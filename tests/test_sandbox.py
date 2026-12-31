@@ -1,5 +1,4 @@
 import fcntl
-import importlib.resources
 import os
 import resource
 import shutil
@@ -304,11 +303,11 @@ def test_read_bytes_is_exact_and_capped(tmp_path: Path) -> None:
 
 
 def _lean_pin() -> str:
-    return importlib.resources.files("tiny_harness").joinpath("lean-toolchain").read_text(encoding="utf-8").strip()
+    return (Sandbox.resource_root() / "lean-toolchain").read_text(encoding="utf-8").strip()
 
 
 def _staged_sandbox(pkg: Path, work: Path) -> Sandbox:
-    return Sandbox(work, lean_toolchain=pkg / "lean-toolchain", lean_stager=("bash", str(pkg / "stage-lean.sh"), "--stage-lean"))
+    return Sandbox(work, lean_toolchain=pkg / "lean-toolchain", lean_stager=("bash", str(pkg / "scripts/setup-env.sh"), "--stage-lean"))
 
 
 def _lean_mount(sandbox: Sandbox) -> Path | None:
@@ -332,12 +331,12 @@ def test_lean_is_the_pinned_toolchain_not_the_newest(tmp_path: Path, monkeypatch
 
 
 def _stage_pkg(tmp_path: Path, name: str = "pkg") -> tuple[Path, Path]:
-    resources = importlib.resources.files("tiny_harness")
+    resources = Sandbox.resource_root()
     pkg, node_cache = tmp_path / name, tmp_path / f"{name}-node-cache"
-    pkg.mkdir(parents=True)
-    (pkg / "lean-toolchain").write_text(resources.joinpath("lean-toolchain").read_text(encoding="utf-8"), encoding="utf-8")
-    stager = pkg / "stage-lean.sh"
-    stager.write_text(resources.joinpath("stage-lean.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    (pkg / "scripts").mkdir(parents=True)
+    (pkg / "lean-toolchain").write_text((resources / "lean-toolchain").read_text(encoding="utf-8"), encoding="utf-8")
+    stager = pkg / "scripts/setup-env.sh"
+    stager.write_text((resources / "scripts/setup-env.sh").read_text(encoding="utf-8"), encoding="utf-8")
     stager.chmod(0o755)
     return pkg, node_cache
 
@@ -527,7 +526,7 @@ def test_lean_stage_script_isolation_ready_fast_path_and_archive_cache(tmp_path:
     assert archive.is_file() and stat.S_IMODE(node_cache.lstat().st_mode) == 0o700
     with (node_cache / f"elan-{slug}.lock").open("r+") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
-        fast = subprocess.run(["bash", str(pkg / "stage-lean.sh"), "--stage-lean", "/nonexistent"], capture_output=True, text=True, timeout=5)
+        fast = subprocess.run(["bash", str(pkg / "scripts/setup-env.sh"), "--stage-lean", "/nonexistent"], capture_output=True, text=True, timeout=5)
     assert fast.returncode == 0 and fast.stdout.strip() == str(staged)
     (native / "lib/lean/Init.olean").write_bytes(b"init-changed")
     shutil.rmtree(node_cache / f"elan-{slug}")
@@ -547,11 +546,30 @@ def test_lean_staging_checks_expected_pin_and_respects_empty_source(tmp_path: Pa
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TINY_HARNESS_CACHE_DIR", str(node_cache))
     monkeypatch.setenv("PATH", "/usr/bin")
-    command = ["bash", str(pkg / "stage-lean.sh"), "--stage-lean"]
+    command = ["bash", str(pkg / "scripts/setup-env.sh"), "--stage-lean"]
     assert subprocess.run([*command, str(native), "leanprover/lean4:v99.0.0"], capture_output=True, timeout=5).returncode == 75
     assert subprocess.run([*command, "", pin], capture_output=True, timeout=5).returncode == 1
     assert not (node_cache / f"elan-{slug}").exists()
     assert subprocess.run(command, capture_output=True, timeout=5).returncode == 0
+
+
+def test_lean_staging_falls_back_to_gzip_without_zstd_or_slurm(tmp_path: Path) -> None:
+    pkg, node_cache = _stage_pkg(tmp_path, "gzip-pkg")
+    pin = _lean_pin()
+    slug, version = pin.replace("/", "--").replace(":", "---"), pin.rsplit(":", 1)[-1].lstrip("v")
+    native = _make_native_lean(tmp_path / "native-gzip", version)
+    clean_bin = tmp_path / "clean-bin"
+    clean_bin.mkdir()
+    for tool in ("bash", "chmod", "dirname", "find", "flock", "gzip", "id", "mkdir", "mktemp", "mv", "readlink", "rm", "tar", "touch"):
+        target = shutil.which(tool)
+        assert target is not None
+        (clean_bin / tool).symlink_to(target)
+    env = {"PATH": str(clean_bin), "HOME": str(tmp_path / "home"), "TINY_HARNESS_CACHE_DIR": str(node_cache)}
+    result = subprocess.run([str(clean_bin / "bash"), str(pkg / "scripts/setup-env.sh"), "--stage-lean", str(native), pin], env=env, capture_output=True, text=True, check=True)
+    staged = node_cache / f"elan-{slug}" / "toolchains" / slug
+    assert result.stdout.strip() == str(staged)
+    assert (node_cache / "archives/lean" / f"{slug}-v1.tar.gz").is_file()
+    assert (staged / "lib/lean/Init.olean").read_bytes() == b"init-v1"
 
 
 def test_lean_executes_hermetically_in_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

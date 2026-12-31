@@ -48,7 +48,7 @@ run_slurm() {
         if [[ $1 == scripts/precommit.sh ]]; then
             mem=$((cpus > 1 ? cpus * 3 : 4))
         fi
-        SLURM_EXIT_IMMEDIATE=75 SLURM_EXIT_ERROR=75 srun --quit-on-interrupt "${part[@]}" -c "$cpus" --mem="${mem}G" -t 0-00:10 --immediate="$delay" "${launch[@]}" scripts/setup-env.sh sh -c '"$@" || exit 2' sh "$@" <&0 &
+        SLURM_EXIT_IMMEDIATE=75 SLURM_EXIT_ERROR=75 srun --quit-on-interrupt "${part[@]}" -c "$cpus" --mem="${mem}G" -t 0-00:10 --immediate="$delay" "${launch[@]}" "$setup_env" sh -c '"$@" || exit 2' sh "$@" <&0 &
         if [[ $1 == scripts/precommit.sh ]]; then
             while [[ -d $ready ]] && kill -0 "$!" 2>/dev/null; do
                 ((SECONDS - t0 < 58)) || stop_slurm "$!" 75
@@ -65,8 +65,8 @@ run_slurm() {
 }
 
 run_in_job() {
-    scripts/setup-env.sh true
-    run_local scripts/setup-env.sh "$@"
+    "$setup_env" true
+    run_local "$setup_env" "$@"
 }
 
 main() {
@@ -74,7 +74,18 @@ main() {
         echo "usage: $0 <command>" >&2
         exit 1
     }
-    cd "$(dirname "$(readlink -f "$0")")/.."
+    local script_dir setup_env project_root
+    script_dir=$(dirname "$(readlink -f "$0")")
+    setup_env=$script_dir/setup-env.sh
+    project_root=$(dirname "$script_dir")
+    if [ -n "${TINY_HARNESS_PROJECT_ROOT:-}" ]; then
+        [[ $TINY_HARNESS_PROJECT_ROOT == /* && -d $TINY_HARNESS_PROJECT_ROOT ]] || {
+            echo "Error: TINY_HARNESS_PROJECT_ROOT must be an existing absolute directory: $TINY_HARNESS_PROJECT_ROOT" >&2
+            exit 1
+        }
+        project_root=$(readlink -f "$TINY_HARNESS_PROJECT_ROOT")
+    fi
+    cd "$project_root"
     [ -z "${SLURM_JOB_ID:-}" ] || run_in_job "$@"
     [ "${LOCAL:-}" != 1 ] && command -v srun >/dev/null || run_local "$@"
     run_slurm "$@"
