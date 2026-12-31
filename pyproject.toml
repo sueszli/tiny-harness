@@ -29,8 +29,9 @@ dependencies = [
 requires = ["setuptools>=80.10.2"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["tiny_harness", "tiny_harness.tools", "tiny_harness.agents", "tiny_harness.llms"]
+[tool.setuptools.packages.find]
+include = ["tiny_harness", "tiny_harness.*"]
+namespaces = true
 
 [tool.setuptools.package-data]
 tiny_harness = ["py.typed", "lean-toolchain", "stage-lean.sh"]
