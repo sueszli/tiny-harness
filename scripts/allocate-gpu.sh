@@ -98,9 +98,17 @@ allocate_gpu() {
     if [[ -n ${SLURM_JOB_ID:-} ]]; then
         step+=(--overlap)
     fi
-    cd "$(dirname "$(readlink -f "$0")")/.."
+    local script_dir setup_env project_root
+    script_dir=$(dirname "$(readlink -f "$0")")
+    setup_env=$script_dir/setup-env.sh
+    project_root=$(dirname "$script_dir")
+    if [ -n "${TINY_HARNESS_PROJECT_ROOT:-}" ]; then
+        [[ $TINY_HARNESS_PROJECT_ROOT == /* && -d $TINY_HARNESS_PROJECT_ROOT ]] || die "Error: TINY_HARNESS_PROJECT_ROOT must be an existing absolute directory: $TINY_HARNESS_PROJECT_ROOT"
+        project_root=$(readlink -f "$TINY_HARNESS_PROJECT_ROOT")
+    fi
+    cd "$project_root"
     unset TINY_HARNESS_GPU_POOL
-    SLURM_EXIT_IMMEDIATE=75 SLURM_EXIT_ERROR=75 exec srun --quit-on-interrupt "--immediate=$immediate" -p "$partitions" "${placement[@]}" --gres="$gres" -c "$cpus" --mem="${mem}G" -t "$duration" "${step[@]}" ./scripts/setup-env.sh sh -c '"$@" || exit 2' sh "$@"
+    SLURM_EXIT_IMMEDIATE=75 SLURM_EXIT_ERROR=75 exec srun --quit-on-interrupt "--immediate=$immediate" -p "$partitions" "${placement[@]}" --gres="$gres" -c "$cpus" --mem="${mem}G" -t "$duration" "${step[@]}" "$setup_env" sh -c '"$@" || exit 2' sh "$@"
 }
 
 main() {

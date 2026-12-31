@@ -54,8 +54,16 @@ h200 141 nvidia_h200 96'
     partitions=${SLURM_GPU_PARTITION:-gpu}
     cpus=$((count * 2))
     total_mem=$((count * mem))
-    cd "$(dirname "$(readlink -f "$0")")/.."
-    TINY_HARNESS_GPU_POOL=$count SLURM_EXIT_IMMEDIATE=75 SLURM_EXIT_ERROR=75 exec srun --quit-on-interrupt --immediate=180 -p "$partitions" -N 1 --ntasks=1 --gres="gpu:$type:$count" -c "$cpus" --mem="${total_mem}G" -t 0-02:00 ./scripts/setup-env.sh sh -c '"$@" || exit 2' sh "$@"
+    local script_dir setup_env project_root
+    script_dir=$(dirname "$(readlink -f "$0")")
+    setup_env=$script_dir/setup-env.sh
+    project_root=$(dirname "$script_dir")
+    if [ -n "${TINY_HARNESS_PROJECT_ROOT:-}" ]; then
+        [[ $TINY_HARNESS_PROJECT_ROOT == /* && -d $TINY_HARNESS_PROJECT_ROOT ]] || _die "Error: TINY_HARNESS_PROJECT_ROOT must be an existing absolute directory: $TINY_HARNESS_PROJECT_ROOT"
+        project_root=$(readlink -f "$TINY_HARNESS_PROJECT_ROOT")
+    fi
+    cd "$project_root"
+    TINY_HARNESS_GPU_POOL=$count SLURM_EXIT_IMMEDIATE=75 SLURM_EXIT_ERROR=75 exec srun --quit-on-interrupt --immediate=180 -p "$partitions" -N 1 --ntasks=1 --gres="gpu:$type:$count" -c "$cpus" --mem="${total_mem}G" -t 0-02:00 "$setup_env" sh -c '"$@" || exit 2' sh "$@"
 }
 
 main "$@"

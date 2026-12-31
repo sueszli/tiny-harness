@@ -1,4 +1,5 @@
 import errno
+import importlib.metadata
 import json
 import math
 import os
@@ -8,6 +9,8 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
+import sysconfig
 import time
 from contextlib import nullcontext, suppress
 from functools import cache
@@ -22,9 +25,6 @@ import pyseccomp
 class Sandbox:
     NOTICE: Final[str] = "Modified for standalone packaging and Lean toolchain staging."
     _lean_cache: ClassVar[dict[tuple[Path, tuple[str, ...], Path], Path]] = {}
-    _lean_dir: ClassVar[Path] = Path(__file__).resolve().parent
-    _default_lean_toolchain: ClassVar[Path] = _lean_dir / "lean-toolchain"
-    _default_lean_stager: ClassVar[tuple[str, ...]] = ("bash", str(_lean_dir / "stage-lean.sh"), "--stage-lean")
     _bwrap_args = cleandoc("""
         /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --cap-drop ALL --hostname sandbox
         --ro-bind /usr /usr --tmpfs /usr/local
@@ -280,6 +280,22 @@ class Sandbox:
         assert cwd is not None and prefix is None, "a borrowed workspace needs a path and takes no prefix"
         return None, Path(cwd), files
 
+    @staticmethod
+    def _has_resources(root: Path) -> bool:
+        return (root / "lean-toolchain").is_file() and (root / "scripts/setup-env.sh").is_file()
+
+    @staticmethod
+    def resource_root() -> Path:
+        source = Path(__file__).resolve().parents[1]
+        for candidate in (source, source / "share/tiny-harness", Path(sysconfig.get_path("data")) / "share/tiny-harness", Path(sys.prefix) / "share/tiny-harness"):
+            if Sandbox._has_resources(candidate):
+                return candidate
+        with suppress(importlib.metadata.PackageNotFoundError):
+            for entry in importlib.metadata.distribution("tiny-harness").files or ():
+                if entry.parts[-2:] == ("tiny-harness", "lean-toolchain") and Sandbox._has_resources(found := Path(str(entry.locate())).resolve().parent):
+                    return found
+        return source
+
     def record_fatal(self, error: str) -> None:
         self.fatal_error = error
 
@@ -329,8 +345,9 @@ class Sandbox:
         self.deadline = time.monotonic() + timeout
         self.fatal_error: str | None = None
         self._freed = False
-        self._lean_toolchain_file = (self._default_lean_toolchain if lean_toolchain is None else Path(lean_toolchain)).resolve()
-        self._lean_stager = self._default_lean_stager if lean_stager is None else tuple(lean_stager)
+        resources = Sandbox.resource_root()
+        self._lean_toolchain_file = (resources / "lean-toolchain" if lean_toolchain is None else Path(lean_toolchain)).resolve()
+        self._lean_stager = ("bash", str(resources / "scripts/setup-env.sh"), "--stage-lean") if lean_stager is None else tuple(lean_stager)
         assert self._lean_stager and all(isinstance(arg, str) and arg for arg in self._lean_stager), "lean_stager must be a non-empty command"
         self.readonly = tuple(map(Sandbox._mount, readonly))
         owned, workspace, files = Sandbox._prepare_workspace(cwd, temporary, prefix)

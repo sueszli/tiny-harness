@@ -71,10 +71,34 @@ sync_venv() {
     exec 9>&-
 }
 
+archive_tool() {
+    if command -v zstd >/dev/null 2>&1; then
+        archive_cmd=zstd
+        archive_ext=tar.zst
+    else
+        archive_cmd=gzip
+        archive_ext=tar.gz
+    fi
+}
+
+unpack_archive() {
+    if [ "$3" = zstd ]; then
+        zstd -q -d -c "$1" | tar -C "$2" -xf -
+    else
+        gzip -d -c "$1" | tar -C "$2" -xf -
+    fi
+}
+
 build_lean_archive() {
-    echo "Packing the Lean toolchain. If the job times out, run once from the project root: srun --immediate=180 ${SLURM_CPU_PARTITION:+-p $SLURM_CPU_PARTITION }-c 8 --mem=20G -t 0-00:30 scripts/setup-env.sh true" >&2
+    if [ "${4:-full}" != lean-only ]; then
+        echo "Packing the Lean toolchain. If the job times out, run once from the project root: srun --immediate=180 ${SLURM_CPU_PARTITION:+-p $SLURM_CPU_PARTITION }-c 8 --mem=20G -t 0-00:30 scripts/setup-env.sh true" >&2
+    fi
     part=$(mktemp "$1.XXXXXXXX")
-    (cd "$2" && find bin lib -xtype f \( -path bin/lean -o -name '*.so*' -o -name '*.olean*' -o -name '*.ir*' \) -print0 | tar --dereference --null -cf - -T -) | zstd -q -1 -T0 >"$part"
+    if [ "$3" = zstd ]; then
+        (cd "$2" && find bin lib -xtype f \( -path bin/lean -o -name '*.so*' -o -name '*.olean*' -o -name '*.ir*' \) -print0 | tar --dereference --null -cf - -T -) | zstd -q -1 -T0 >"$part"
+    else
+        (cd "$2" && find bin lib -xtype f \( -path bin/lean -o -name '*.so*' -o -name '*.olean*' -o -name '*.ir*' \) -print0 | tar --dereference --null -cf - -T -) | gzip -1 >"$part"
+    fi
     mv "$part" "$1"
     part=""
 }
@@ -105,19 +129,19 @@ safe_archive() {
 }
 
 fill_lean() (
-    local staging dest part=""
+    local archive=$1 src=$2 key=$3 tool=$4 mode=$5 velvet=${6:-} staging dest part=""
     staging=$(mktemp -d "$ELAN_HOME.XXXXXXXX")
     trap 'rm -rf ${staging:+"$staging"} ${part:+"$part"}' EXIT
-    dest=$staging/toolchains/$3
-    safe_archive "$1"
+    dest=$staging/toolchains/$key
+    safe_archive "$archive"
     mkdir -p "$dest"
-    [ -f "$1" ] || build_lean_archive "$1" "$2" >&2
-    zstd -q -d -c "$1" | tar -C "$dest" -xf -
-    if [ -n "${4:-}" ]; then
-        local velvet=$CACHE/velvet/velvet-$4-$3.tar.zst
-        safe_archive "$velvet"
-        [ -f "$velvet" ] || build_velvet_archive "$velvet" "$4" "$2" >&2
-        zstd -q -d -c "$velvet" | tar -C "$dest/lib/lean" -xf -
+    [ -f "$archive" ] || build_lean_archive "$archive" "$src" "$tool" "$mode" >&2
+    unpack_archive "$archive" "$dest" "$tool"
+    if [ -n "$velvet" ]; then
+        local velvet_archive=$CACHE/velvet/velvet-$velvet-$key.tar.zst
+        safe_archive "$velvet_archive"
+        [ -f "$velvet_archive" ] || build_velvet_archive "$velvet_archive" "$velvet" "$src" >&2
+        unpack_archive "$velvet_archive" "$dest/lib/lean" zstd
     fi
     valid_lean "$dest" || exit 75
     touch "$staging/ready"
@@ -127,29 +151,35 @@ fill_lean() (
 )
 
 populate_lean() {
-    local key=$1 velvet=$2 src=$3 mode=$4 pin=$5 archive
+    local key=$1 velvet=$2 src=$3 mode=$4 pin=$5 archive_root archive_cmd archive_ext archive
     ready_lean "$ELAN_HOME" "$key" && return 0
     if [ -e "$ELAN_HOME" ]; then
         ELAN_HOME+=.repair
         ready_lean "$ELAN_HOME" "$key" && return 0
     fi
     [ ! -e "$ELAN_HOME" ] && [ ! -L "$ELAN_HOME" ] || exit 75
-    if [ "$mode" = lean-only ] && ! private_dir "$CACHE" 2>/dev/null; then
-        CACHE=$node_cache/archives
-        private_dir "$CACHE"
+    if [ "$mode" = lean-only ]; then
+        archive_root=$node_cache/archives
+        private_dir "$archive_root"
+    else
+        archive_root=$CACHE
     fi
-    archive=$CACHE/lean/$key-v1.tar.zst
+    archive_tool
+    archive=$archive_root/lean/$key-v1.$archive_ext
     if [ ! -f "$archive" ] && { [ -z "$src" ] || ! valid_lean "$src"; }; then
         echo "Error: $pin is not installed. Run: elan toolchain install $pin" >&2
         exit 1
     fi
-    fill_lean "$archive" "$src" "$key" "$velvet"
+    fill_lean "$archive" "$src" "$key" "$archive_cmd" "$mode" "$velvet"
 }
 
 sync_lean() {
     local velvet=ce0dc5c4082dfbeecdeb035b1884866627a9b1f8
-    local mode=${1:-full} pin key
-    pin=$(<"$repo/tiny_harness/lean-toolchain")
+    local mode=${1:-full} toolchain_file=$harness_root/lean-toolchain pin key
+    if [ "$mode" != lean-only ] && [ -f "$repo/lean-toolchain" ]; then
+        toolchain_file=$repo/lean-toolchain
+    fi
+    pin=$(<"$toolchain_file")
     if [ "$#" -ge 3 ] && [ "$pin" != "$3" ]; then
         echo "Error: Lean pin changed to $pin. Expected $3." >&2
         exit 75
@@ -218,15 +248,13 @@ cpu_vllm() {
 
 stage_lean() {
     trap_failures
-    local ROOT=${ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/tiny-harness}
-    local CACHE=${CACHE:-$ROOT/cache}
     private_dir "$node_cache"
     sync_lean lean-only "$@"
 }
 
 main() {
-    local repo user_name node_cache
-    repo=$(dirname "$(dirname "$(readlink -f "$0")")")
+    local harness_root repo user_name node_cache
+    harness_root=$(dirname "$(dirname "$(readlink -f "$0")")")
     user_name=${USER:-$(id -un)}
     node_cache=${TINY_HARNESS_CACHE_DIR:-/tmp/tiny-harness-cache-$user_name}
     if [ "${1:-}" = --stage-lean ]; then
@@ -234,8 +262,17 @@ main() {
         stage_lean "$@"
         exit 0
     fi
+    repo=$harness_root
+    if [ -n "${TINY_HARNESS_PROJECT_ROOT:-}" ]; then
+        [[ $TINY_HARNESS_PROJECT_ROOT == /* && -d $TINY_HARNESS_PROJECT_ROOT ]] || {
+            echo "Error: TINY_HARNESS_PROJECT_ROOT must be an existing absolute directory: $TINY_HARNESS_PROJECT_ROOT" >&2
+            exit 1
+        }
+        repo=$(readlink -f "$TINY_HARNESS_PROJECT_ROOT")
+    fi
     require_slurm
     trap_failures
+    cd "$repo"
     export_env
     private_dir "$CACHE"
     job_tmpdir

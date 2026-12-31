@@ -52,9 +52,14 @@ class _ScriptedModel(Model, abstract=True):
 
 def test_package_resources_and_discovery() -> None:
     pkg = importlib.resources.files("tiny_harness")
-    for name in ("py.typed", "lean-toolchain", "stage-lean.sh"):
-        assert pkg.joinpath(name).is_file(), name
-    pin = pkg.joinpath("lean-toolchain").read_text(encoding="utf-8").strip()
+    assert pkg.joinpath("py.typed").is_file()
+    for removed in ("lean-toolchain", "stage-lean.sh"):
+        assert not pkg.joinpath(removed).is_file(), removed
+    resources = Sandbox.resource_root()
+    assert (resources / "lean-toolchain").is_file()
+    for name in ("allocate-cpu.sh", "allocate-gpu.sh", "allocate-gpu-pool.sh", "precommit.sh", "setup-env.sh"):
+        assert (resources / "scripts" / name).is_file(), name
+    pin = (resources / "lean-toolchain").read_text(encoding="utf-8").strip()
     assert pin.startswith("leanprover/lean4:v")
     tool_names = {tool.name for tool in discover_tools()}
     expected = {"bash", "compact", "compile_lean", "compile_velvet", "edit", "eval_lean", "eval_velvet", "lean_author", "lean_prover", "read", "velvet_author", "verify_lean_defs", "verify_lean_theorem", "verify_velvet", "write"}
@@ -89,7 +94,7 @@ def test_sandbox_isolation_and_file_ops(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 def test_sandbox_elan_home_uses_pinned_toolchain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin = importlib.resources.files("tiny_harness").joinpath("lean-toolchain").read_text(encoding="utf-8").strip()
+    pin = (Sandbox.resource_root() / "lean-toolchain").read_text(encoding="utf-8").strip()
     slug = pin.replace("/", "--").replace(":", "---")
     pinned = tmp_path / "toolchains" / slug
     newer = tmp_path / "toolchains" / "leanprover--lean4---v99.0.0"
@@ -103,7 +108,7 @@ def test_sandbox_elan_home_uses_pinned_toolchain(tmp_path: Path, monkeypatch: py
 
 
 def test_sandbox_portable_stager_and_explicit_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin = importlib.resources.files("tiny_harness").joinpath("lean-toolchain").read_text(encoding="utf-8").strip()
+    pin = (Sandbox.resource_root() / "lean-toolchain").read_text(encoding="utf-8").strip()
     slug, version = pin.replace("/", "--").replace(":", "---"), pin.rsplit(":", 1)[-1].lstrip("v")
     cache_dir, home = tmp_path / "cache", tmp_path / "home"
     home.mkdir()
@@ -123,7 +128,7 @@ def test_sandbox_portable_stager_and_explicit_override(tmp_path: Path, monkeypat
 
 
 def test_sandbox_stager_rejects_symlink_cache_and_supports_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin = importlib.resources.files("tiny_harness").joinpath("lean-toolchain").read_text(encoding="utf-8").strip()
+    pin = (Sandbox.resource_root() / "lean-toolchain").read_text(encoding="utf-8").strip()
     version = pin.rsplit(":", 1)[-1].lstrip("v")
     home, target_dir = tmp_path / "home", tmp_path / "target"
     home.mkdir()
