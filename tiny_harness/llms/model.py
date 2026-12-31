@@ -1,0 +1,458 @@
+import inspect
+import json
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack, suppress
+from functools import partial
+from pathlib import Path
+from subprocess import Popen
+from types import SimpleNamespace
+from typing import IO, Annotated, Any, ClassVar, Literal, Self, overload, override
+
+import jsonyx
+from jsonschema import Draft202012Validator, SchemaError, ValidationError
+from pydantic import Field, TypeAdapter
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+from tiny_harness.tools.tool import discover_tools
+
+
+class Reply:
+    type Error = Literal["length", "malformed", "schema"]
+
+    def __init__(self, reasoning: str = "", content: str = "", calls: list[tuple[str, dict[str, object]]] | None = None, usage: dict[str, Any] | None = None, model: str | None = None, error: Error | None = None) -> None:
+        self.reasoning = reasoning
+        self.content = content
+        self.calls: list[tuple[str, dict[str, object]]] = [] if calls is None else calls
+        self.usage: dict[str, Any] = {} if usage is None else usage
+        self.model: str | None = model.strip() or None if isinstance(model, str) else None
+        self.error = error
+
+    def __str__(self) -> str:
+        text = self.content.strip()
+        try:
+            envelope = json.loads(text)
+        except RecursionError:
+            return ""
+        except ValueError:
+            return text
+        match envelope:
+            case {"content": str(answer), "calls": []} if len(envelope) == 2:
+                return answer.strip()
+            case {"content": _} | {"calls": _}:
+                return ""
+        return text
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Reply) and (self.reasoning, self.content, self.calls, self.usage, self.model, self.error) == (other.reasoning, other.content, other.calls, other.usage, other.model, other.error)
+
+
+class Model:
+    SampleCount = Annotated[int, Field(strict=True, ge=1, le=16)]
+    type Sample = tuple[str | None, str, int | None]
+
+    max_prompt_tokens: int
+    name: ClassVar[str]
+    supports_images: ClassVar[bool] = False
+    closed: bool = False
+
+    _reply = "Reply as the assistant to the last message of the conversation below."
+    plain_prefix = _reply + "\n\n"
+    context_full_error: ClassVar[str] = "error: context full. your last reply was dropped. call compact alone"
+    cut_off_error: ClassVar[str] = "error: reply cut off. think less"
+    bad_calls_error: ClassVar[str] = "error: bad tool call format. none ran"
+    _chat_prompt = f"You are the model of a coding harness. You cannot run commands or read or edit files. The harness runs the tools you call and sends their outputs back as tool messages. {_reply} Every tool call is approved, so never ask for approval. Put your answer in content. Never call the tools below yourself. Put the tool calls to run, in order, in calls, each with the tool name and its arguments as a JSON object encoded as a string. Leave calls empty when you are done."
+    _schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {"content": {"type": "string"}, "calls": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "arguments": {"type": "string"}}, "required": ["name", "arguments"], "additionalProperties": False}}}, "required": ["content", "calls"], "additionalProperties": False}
+
+    _supports_schema: ClassVar[bool] = True
+    _strict_calls = False
+    _batch = Draft202012Validator(_schema)
+    _object = TypeAdapter(dict[str, Any])
+    _models: ClassVar[dict[str, type["Model"]]] = {}
+
+    @staticmethod
+    def _check_schema(response_grammar: object) -> None:
+        assert isinstance(response_grammar, dict), "invalid response grammar: schema must be an object"
+        try:
+            parsed = json.loads(json.dumps(response_grammar, allow_nan=False))
+        except (TypeError, ValueError, RecursionError) as e:
+            assert False, f"invalid response grammar: {e}"
+        assert parsed == response_grammar, "invalid response grammar: schema must use JSON types and string keys"
+        draft = "https://json-schema.org/draft/2020-12/schema"
+        assert "$schema" not in response_grammar or response_grammar["$schema"] in (draft, f"{draft}#"), f"invalid response grammar: unsupported $schema {response_grammar['$schema']!r}"
+        try:
+            Draft202012Validator.check_schema(response_grammar)
+        except SchemaError as e:
+            assert False, f"invalid response grammar: {e.message}"
+        except RecursionError as e:
+            assert False, f"invalid response grammar: {e}"
+
+    @staticmethod
+    def _validate_reply(reply: Reply, schema: dict[str, Any]) -> tuple[Reply, str | None]:
+        prefix = "error: reply violates response grammar: "
+        try:
+            value = jsonyx.loads(reply.content)
+        except (jsonyx.JSONSyntaxError, ValueError, RecursionError) as e:
+            return Reply(reply.reasoning, reply.content, reply.calls, reply.usage, reply.model, "malformed"), f"{prefix}invalid json: {e}"
+        try:
+            Draft202012Validator(schema, registry=Registry()).validate(value)
+        except ValidationError as e:
+            detail = e.message
+        except (Unresolvable, RecursionError) as e:
+            detail = str(e)
+        else:
+            return reply, None
+        return Reply(reply.reasoning, reply.content, reply.calls, reply.usage, reply.model, "schema"), prefix + detail
+
+    @staticmethod
+    def _from_prompt(model_type: type["Model"], /, prompt: str | list[dict[str, Any]], tools: list[dict[str, object]] | None = None, *, response_grammar: dict[str, Any] | None = None, **config: Any) -> tuple[Reply, str | None]:
+        messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+        with model_type(**config) as model:
+            return model(messages, tools if tools is not None else [], response_grammar=response_grammar)
+
+    @staticmethod
+    def _discover_models() -> dict[str, type["Model"]]:
+        discover_tools()
+        return dict(sorted(Model._models.items()))
+
+    @staticmethod
+    def _lookup(choices: dict[str, type["Model"]], args: Sequence[str]) -> type["Model"]:
+        return choices[args[0]]
+
+    @staticmethod
+    def _choice() -> Any:
+        choices = Model._discover_models()
+        spec = SimpleNamespace(choices=tuple(choices), instance_from_str=partial(Model._lookup, choices))
+        return Annotated[type["Model"], spec]
+
+    type Choice = Annotated[type["Model"], SimpleNamespace(constructor_factory=_choice)]
+
+    @staticmethod
+    def _tokens(instructions: str) -> int:
+        return len(instructions.encode()) // 3
+
+    @staticmethod
+    def _plain(messages: list[dict[str, Any]], max_prompt_tokens: int) -> tuple[str, int]:
+        instructions = Model.plain_prefix + json.dumps(messages)
+        tokens = Model._tokens(instructions)
+        assert tokens <= max_prompt_tokens, "prompt too long"
+        return instructions, tokens
+
+    def _metered(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        tokens = next((message.get("tokens") for message in reversed(messages) if message["role"] == "assistant"), None)
+        if tokens is None:
+            return messages
+        return [*messages[:-1], {**messages[-1], "content": f"{messages[-1]['content']}\n\ncontext: {tokens} of {self.max_prompt_tokens} tokens"}]
+
+    @staticmethod
+    def _request(instructions: str, tokens: int, metered: list[dict[str, Any]], response_grammar: dict[str, Any], /) -> tuple[Reply, str | None]:
+        assert False, "Model subclasses must implement __call__"
+
+    @staticmethod
+    def _complete(instructions: str, tokens: int, /) -> "Model.Sample":
+        assert False, "Model subclasses must implement plain text completion"
+
+    def _sample(self, requests: list[tuple[str, int]]) -> list["Model.Sample"]:
+        if self._complete is Model._complete:
+            return [(self._complete_text([{"role": "user", "content": text}]), "stop", None) for text, _ in requests]
+        assert not self.closed, f"{self.name} client is closed"
+        prompts = [Model._plain([{"role": "user", "content": text}], self.max_prompt_tokens) for text, _ in requests]
+        return [self._complete(*prompt) for prompt in prompts]
+
+    def _complete_text(self, messages: list[dict[str, Any]]) -> str:
+        assert not self.closed, f"{self.name} client is closed"
+        text, _, _ = self._complete(*Model._plain(messages, self.max_prompt_tokens))
+        assert text is not None, f"{self.name} failed: reply cut off"
+        return text
+
+    @staticmethod
+    def _parse_calls(reply: Reply, strict: bool) -> tuple[Reply, str | None]:
+        decode = Model._object.validate_json if strict else json.loads
+        try:
+            batch = decode(reply.content)
+            if strict:
+                Model._batch.validate(batch)
+            parsed = [(c["name"], decode(c["arguments"])) for c in batch["calls"]]
+        except (ValidationError, ValueError, TypeError, KeyError, RecursionError):
+            parsed = None
+        if parsed is None or any(not isinstance(name, str) or (strict and not name) or not isinstance(arguments, dict) for name, arguments in parsed):
+            return reply, Model.bad_calls_error
+        return Reply(reply.reasoning, reply.content, parsed, reply.usage, reply.model, reply.error), None
+
+    def _respond(self, messages: list[dict[str, Any]], tools: list[dict[str, object]], *, response_grammar: dict[str, Any] | None = None) -> tuple[Reply, str | None]:
+        assert not self.closed, f"{self.name} client is closed"
+        history = [{k: v for k, v in message.items() if k not in ("reasoning", "tokens", "images")} for message in messages]
+        schema = self._schema if response_grammar is None else response_grammar
+        prompt = self._chat_prompt if response_grammar is None else self._reply
+        if not self._supports_schema:
+            prompt = f"{prompt} Return only raw JSON matching this schema.\nJSON schema: {json.dumps(schema)}"
+        elif response_grammar is not None:
+            prompt = f"{prompt} Return only raw JSON matching the required schema."
+        payload = {"tools": tools, "messages": history} if response_grammar is None else history
+        instructions = f"{prompt}\n\n{json.dumps(payload)}"
+        reply, err = self._request(instructions, Model._tokens(instructions), messages, schema)
+        if err is not None:
+            return reply, err
+        if response_grammar is not None:
+            return Reply(reply.reasoning, reply.content.strip(), reply.calls, reply.usage, reply.model, reply.error), None
+        return Model._parse_calls(reply, self._strict_calls)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+    @overload
+    def __call__(self, messages: list[dict[str, Any]], tools: list[dict[str, object]], *, response_grammar: dict[str, Any] | None = None) -> tuple[Reply, str | None]: ...
+
+    @overload
+    def __call__(self, messages: list[dict[str, Any]]) -> str: ...
+
+    @overload
+    def __call__(self, *, requests: list[tuple[str, int]]) -> list["Model.Sample"]: ...
+
+    def __call__(self, messages: list[dict[str, Any]] | None = None, tools: list[dict[str, object]] | None = None, *, response_grammar: dict[str, Any] | None = None, requests: list[tuple[str, int]] | None = None) -> tuple[Reply, str | None] | str | list["Model.Sample"]:
+        if requests is not None:
+            assert messages is None and tools is None and response_grammar is None, "requests must be used alone"
+            return self._sample(requests)
+        assert messages is not None, "messages are required"
+        if tools is None:
+            assert response_grammar is None, "response_grammar requires a tools list"
+            return self._complete_text(messages)
+        if response_grammar is not None:
+            assert not tools, "response_grammar cannot be used with tools"
+            self._check_schema(response_grammar)
+        reply, err = self._respond(self._metered(messages), tools, response_grammar=response_grammar)
+        if response_grammar is None or err is not None:
+            return reply, err
+        return self._validate_reply(reply, response_grammar)
+
+    def __init_subclass__(cls, *, abstract: bool = False) -> None:
+        super().__init_subclass__()
+        if abstract:
+            return
+        cls.name = re.sub(r"(?<=[a-z])(?=[A-Z])", "-", cls.__name__).lower()
+        Model._models[cls.name] = cls
+
+    @overload
+    def __new__(cls, prompt: str | list[dict[str, Any]], tools: list[dict[str, object]] | None = None, *, response_grammar: dict[str, Any] | None = None, **config: Any) -> tuple[Reply, str | None]: ...
+
+    @overload
+    def __new__(cls, *args: Any, **config: Any) -> Self: ...
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self | tuple[Reply, str | None]:
+        if (args[0] if args else kwargs.get("prompt")) is None:
+            return object.__new__(cls)
+        parameters = list(inspect.signature(cls.__init__).parameters.values())[1:]
+        if any(p.name == "prompt" or p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL) for p in parameters):
+            return object.__new__(cls)
+        return Model._from_prompt(cls, *args, **kwargs)
+
+
+class HarnessWrapper(Model, abstract=True):
+    model_name: ClassVar[str]
+    binary: ClassVar[str]
+    context_window: ClassVar[int]
+    reserve = 32768
+    timeout: float = 1800
+    max_output: int = 16 << 20
+    base_env: ClassVar[tuple[str, ...]] = ("PATH", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy")
+    auth_env: ClassVar[tuple[str, ...]] = ()
+    _supports_schema: ClassVar[bool]
+    _usage_key: ClassVar[str] = "output_tokens"
+    _grammar_parse_error: ClassVar[bool] = False
+    _state_spec: ClassVar[tuple[str, tuple[str, ...], str] | None] = None
+
+    def _stdout_bounds(self, instructions: str) -> tuple[int, Callable[[bytes], bytes]]:
+        return self.max_output, bytes
+
+    @staticmethod
+    def _state_env(home: Path) -> tuple[dict[str, str], list[tuple[str, tuple[str, ...], str, Path]]]:
+        return {}, []
+
+    def _command(self, _tmp: str, _instructions: str, _schema: str | None, /) -> tuple[list[str], str | None]:
+        assert False, f"{self.binary} must implement _command"
+
+    def _parse(self, _events: list[dict[str, Any]], _stdout: str, _structured: bool = False, /) -> tuple[Reply, dict[str, Any] | None]:
+        assert False, f"{self.binary} must implement _parse"
+
+    def _isolated(self, stack: ExitStack) -> tuple[Path, Path, dict[str, str]]:
+        base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"{self.binary}-"))).resolve()
+        cwd, home, tmpdir = base / "cwd", base / "home", base / "tmp"
+        for directory in (cwd, home, tmpdir):
+            directory.mkdir(mode=0o700)
+        return cwd, tmpdir, self._env(cwd, home, tmpdir)
+
+    @override
+    def _complete(self, instructions: str, _tokens: int, /) -> Model.Sample:
+        reply, err = self._execute_cli(instructions, None)
+        assert err is None, err
+        tokens = reply.usage.get("completion_tokens")
+        assert tokens is None or (type(tokens) is int and tokens >= 0), f"{self.binary} failed: invalid usage"
+        return (reply.content, "stop", tokens)
+
+    @staticmethod
+    def _kill_group(process: Popen[bytes]) -> None:
+        if process.returncode is not None:
+            return
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+    @staticmethod
+    def _poll_events(poll: select.poll, remaining: dict[int, int], out_fd: int, buffers: tuple[bytearray, bytearray, int, Callable[[bytes], bytes]], wait: float) -> tuple[dict[int, int], bool, bool]:
+        out, err, max_output, filter_chunk = buffers
+        updated = dict(remaining)
+        events = poll.poll(max(0, min(wait * 1000, 50)))
+        for fd, _ in events:
+            chunk = os.read(fd, min(65536, updated[fd] + 1))
+            data = filter_chunk(chunk) if fd == out_fd else chunk
+            updated[fd] -= len(chunk)
+            out.extend(data) if fd == out_fd else (err.extend(data), err.__delitem__(slice(None, -4096)))
+            if updated[fd] < 0 or len(out) > max_output:
+                return updated, True, bool(events)
+            if not chunk:
+                poll.unregister(fd)
+                del updated[fd]
+        return updated, False, bool(events)
+
+    def _reap_if_exited(self, process: Popen[bytes], has_remaining: bool, deadline: float) -> tuple[bool, float]:
+        if process.returncode is not None or not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            return False, deadline
+        assert time.monotonic() < deadline, f"{self.binary} failed: timed out after {self.timeout} seconds"
+        HarnessWrapper._kill_group(process)
+        return not has_remaining, min(deadline, time.monotonic() + 1)
+
+    def _run(self, stack: ExitStack, command: list[str], cwd: Path, env: dict[str, str], deadline: float, *, stdin: int | IO[bytes], bounds: tuple[int, Callable[[bytes], bytes]]) -> tuple[int | None, bytearray, bytearray]:
+        input_limit, filter_chunk = bounds
+        process = stack.enter_context(Popen(command, cwd=str(cwd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env))
+        stack.callback(HarnessWrapper._kill_group, process)
+        assert process.stdout is not None and process.stderr is not None
+        out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
+        out, err = bytearray(), bytearray()
+        remaining = {out_fd: input_limit, err_fd: self.max_output}
+        poll = select.poll()
+        for fd in remaining:
+            poll.register(fd, select.POLLIN)
+        while remaining or process.returncode is None:
+            done, deadline = self._reap_if_exited(process, bool(remaining), deadline)
+            if done:
+                break
+            wait = deadline - time.monotonic()
+            remaining, overflow, had_events = HarnessWrapper._poll_events(poll, remaining, out_fd, (out, err, self.max_output, filter_chunk), wait)
+            if overflow:
+                return None, out, err
+            if wait <= 0 and (process.returncode is None or not had_events):
+                assert process.returncode is not None and out_fd not in remaining, f"{self.binary} failed: timed out after {self.timeout} seconds"
+                break
+        return process.returncode, out, err
+
+    def _prepare_state(self, home: Path) -> dict[str, str]:
+        env: dict[str, str] = {}
+        links: list[tuple[str, tuple[str, ...], str, Path]] = []
+        if self._state_spec is not None:
+            rel_dir, env_vars, auth_file = self._state_spec
+            state_dir = home / rel_dir
+            state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            env.update({var: str(state_dir) for var in env_vars})
+            links.append((f"~/{rel_dir}", env_vars, auth_file, state_dir / auth_file))
+        extra, extra_links = self._state_env(home)
+        for default, names, filename, dst in (*links, *extra_links):
+            raw = next((value for name in names if (value := os.environ.get(name, "").strip())), default)
+            path = Path(raw).expanduser().absolute() / filename
+            if path.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                dst.symlink_to(path)
+        return env | extra
+
+    def _env(self, cwd: Path, home: Path, tmpdir: Path) -> dict[str, str]:
+        xdg = {"XDG_CONFIG_HOME": home / ".config", "XDG_DATA_HOME": home / ".local" / "share", "XDG_STATE_HOME": home / ".local" / "state", "XDG_CACHE_HOME": home / ".cache"}
+        for directory in xdg.values():
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env = {key: value for key in (*self.base_env, *self.auth_env) if (value := os.environ.get(key)) is not None}
+        paths: list[str] = []
+        for entry in os.get_exec_path(env):
+            with suppress(FileNotFoundError):
+                paths.append(entry if os.path.isabs(entry) else str(Path(entry).absolute()))
+        env["PATH"] = os.pathsep.join(paths) or os.devnull
+        env.setdefault("LANG", "C.UTF-8")
+        env.update({"HOME": str(home), "TMPDIR": str(tmpdir), "TERM": "dumb", "GIT_CEILING_DIRECTORIES": str(cwd.parent), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0", **{key: str(path) for key, path in xdg.items()}})
+        return env | self._prepare_state(home)
+
+    @staticmethod
+    def _cli_events(stdout: str) -> list[dict[str, Any]]:
+        return [jsonyx.loads(line) for line in stdout.split("\n") if line.lstrip().startswith("{")]
+
+    def _cli_usage(self, event: dict[str, Any]) -> dict[str, Any]:
+        usage = event.get("usage")
+        tokens = usage.get(self._usage_key) if isinstance(usage, dict) else None
+        assert type(tokens) is int and tokens >= 0, f"{self.binary} failed: invalid usage"
+        return {"completion_tokens": tokens}
+
+    def _finish_cli(self, code: int | None, out: bytearray, err: bytearray, structured: bool) -> tuple[Reply, str | None]:
+        if code is None:
+            return Reply(error="length"), f"{self.binary} failed: output exceeded {self.max_output} bytes"
+        stdout, stderr = out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+        assert code == 0, f"{self.binary} failed: {stdout[-500:]}{stderr[-500:]}"
+        parse_errors = (jsonyx.JSONSyntaxError, ValueError) if self._grammar_parse_error else ()
+        try:
+            events = HarnessWrapper._cli_events(stdout)
+        except parse_errors as error:
+            assert False, f"reply violates response grammar: {error}" if structured else str(error)
+        reply, usage_event = self._parse(events, stdout, structured)
+        usage = self._cli_usage(usage_event) if usage_event is not None else reply.usage
+        return Reply(reply.reasoning, reply.content, reply.calls, usage, reply.model, reply.error), self.cut_off_error if reply.error == "length" else None
+
+    def _execute_cli(self, instructions: str, schema: str | None) -> tuple[Reply, str | None]:
+        assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
+        with ExitStack() as stack:
+            cwd, tmpdir, env = self._isolated(stack)
+            command, stdin = self._command(str(cwd), instructions, schema)
+            if stdin is None:
+                (cwd / "instructions.md").write_text(instructions)
+            if schema is not None and self._supports_schema:
+                (cwd / "schema.json").write_text(schema)
+            stdin_arg: int | IO[bytes] = subprocess.DEVNULL
+            if stdin is not None:
+                stdin_file = stack.enter_context(tempfile.TemporaryFile(dir=tmpdir))
+                stdin_file.write(stdin.encode("utf-8"))
+                stdin_file.seek(0)
+                stdin_arg = stdin_file
+            code, out, err = self._run(stack, command, cwd, env, time.monotonic() + self.timeout, stdin=stdin_arg, bounds=self._stdout_bounds(instructions))
+        return self._finish_cli(code, out, err, schema is not None)
+
+    @override
+    def _request(self, instructions: str, tokens: int, _metered: list[dict[str, Any]], response_grammar: dict[str, Any], /) -> tuple[Reply, str | None]:
+        schema = json.dumps(response_grammar)
+        if tokens > self.max_prompt_tokens:
+            return Reply(usage={"prompt_tokens": tokens, "completion_tokens": 0}), self.context_full_error
+        try:
+            reply, err = self._execute_cli(instructions, schema)
+        except (AssertionError, jsonyx.JSONSyntaxError, ValueError, KeyError, TypeError, OSError, RecursionError) as e:
+            return Reply(usage={"prompt_tokens": tokens, "completion_tokens": 0}), f"error: {str(e)[:1000]}"
+        usage = {"completion_tokens": 0, **reply.usage, "prompt_tokens": tokens}
+        if err is not None and not err.startswith("error: "):
+            err = f"error: {err[:1000]}"
+        return Reply(reply.reasoning, reply.content, reply.calls, usage, reply.model, reply.error), err
+
+    @property
+    def model(self) -> str:
+        return self.model_name
+
+    def __init__(self, *, timeout: float | None = None, max_output: int | None = None) -> None:
+        assert shutil.which(self.binary), f"{self.binary} is not installed"
+        self.timeout = self.timeout if timeout is None else timeout
+        self.max_output = self.max_output if max_output is None else max_output
+        assert type(self.timeout) in (int, float) and math.isfinite(self.timeout) and self.timeout > 0, f"{self.binary} failed: invalid timeout"
+        assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
+        self.max_prompt_tokens = self.context_window - self.reserve

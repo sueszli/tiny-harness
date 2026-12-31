@@ -1,0 +1,14 @@
+tiny-harness is a Python 3.12 library providing a Linux bubblewrap/prlimit/seccomp sandbox, a tool and agent execution loop, multi-provider LLM wrappers, and optional Lean 4 and Velvet verification tools.
+
+The package requires Python 3.12 and Linux with /usr/bin/bwrap and /usr/bin/prlimit available for sandboxed command execution. Optional Lean tools use the toolchain pinned in tiny_harness/lean-toolchain via ELAN_HOME or the packaged portable staging helper tiny_harness/stage-lean.sh.
+
+Install with pip or uv.
+
+    pip install .
+    uv pip install .
+
+Run the CLI.
+
+    python -m tiny_harness.main "<task>"
+
+The MIT License (LICENSE) covers new work. Inherited code remains under the Apache License 2.0 (LICENSE-APACHE).

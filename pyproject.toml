@@ -1,0 +1,37 @@
+[project]
+name = "tiny-harness"
+version = "0.1.0"
+description = "Sandboxed tool, agent, and LLM provider harness"
+readme = { file = "README", content-type = "text/plain" }
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "LICENSE-APACHE"]
+requires-python = "==3.12.*"
+dependencies = [
+    "anyio>=4.16.0",
+    "boltons>=26.2.0",
+    "click>=8.5.1",
+    "httpx2>=2.16.2",
+    "jsonschema>=4.26.0",
+    "jsonyx>=1.2.1",
+    "lark>=1.2.2",
+    "markdown-it-py>=4.3.0",
+    "more-itertools>=11.2.1",
+    "openai>=3.55.1",
+    "pdftext>=0.7.1",
+    "pillow>=13.0.0",
+    "pydantic>=2.14.3",
+    "pydantic-core>=2.50.4",
+    "pyseccomp>=0.1.2",
+    "referencing>=0.37.0",
+    "vllm>=0.31.0",
+]
+
+[build-system]
+requires = ["setuptools>=80.10.2"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["tiny_harness", "tiny_harness.tools", "tiny_harness.agents", "tiny_harness.llms"]
+
+[tool.setuptools.package-data]
+tiny_harness = ["py.typed", "lean-toolchain", "stage-lean.sh"]

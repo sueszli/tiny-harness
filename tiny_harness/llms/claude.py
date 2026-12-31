@@ -1,0 +1,59 @@
+import json
+from typing import Any, ClassVar, override
+
+from more_itertools import one
+
+from tiny_harness.llms.model import HarnessWrapper, Reply
+
+
+class Claude(HarnessWrapper, abstract=True):
+    binary = "claude"
+    context_window = 1000000
+    auth_env = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL")
+    _grammar_parse_error: ClassVar[bool] = True
+    _state_spec = (".claude", ("CLAUDE_CONFIG_DIR",), ".credentials.json")
+
+    @staticmethod
+    def _reported_model(events: list[dict[str, Any]], out: dict[str, Any]) -> str | None:
+        messages = [event["message"] for event in events if event["type"] == "assistant" and isinstance(event.get("message"), dict)]
+        raw_candidates = [message.get("model") for message in messages] if any("model" in message for message in messages) else out.get("modelUsage")
+        if not isinstance(raw_candidates, (list, dict)):
+            return None
+        candidates = {raw.strip() or None if isinstance(raw, str) else None for raw in raw_candidates}
+        model = next(iter(candidates)) if len(candidates) == 1 else None
+        return None if model == "<synthetic>" else model
+
+    @override
+    def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:
+        command = [self.binary, "-p", "--verbose", "--model", self.model_name, "--output-format", "stream-json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--system-prompt-file", f"{tmp}/instructions.md"]
+        return [*command, *(["--json-schema", schema] if schema is not None else []), "Reply as your instructions say."], None
+
+    @override
+    def _parse(self, events: list[dict[str, Any]], stdout: str, structured: bool = False) -> tuple[Reply, dict[str, Any] | None]:
+        count_error = AssertionError("claude failed: expected one result")
+        out = one([event for event in events if event["type"] == "result"], too_short=count_error, too_long=count_error)
+        assert out["is_error"] is False, f"claude failed: {stdout[-500:]}"
+        tools = [block["name"] for event in events if event["type"] == "assistant" for block in event["message"]["content"] if block["type"] == "tool_use"]
+        used = [name for name in tools if name != "StructuredOutput"]
+        assert not used, f"claude failed: it called {used} itself. put them in calls"
+        value = out.get("structured_output")
+        has_structured = structured and (value is not None or ("structured_output" in out and "StructuredOutput" in tools))
+        text = json.dumps(value) if has_structured else out["result"]
+        assert isinstance(text, str), "claude failed: expected text"
+        return Reply("", text, [], {}, Claude._reported_model(events, out)), out
+
+
+class ClaudeHaiku(Claude):
+    model_name = "claude-haiku-5-5"
+
+
+class ClaudeSonnet(Claude):
+    model_name = "claude-sonnet-5-5"
+
+
+class ClaudeOpus(Claude):
+    model_name = "claude-opus-5-5"
+
+
+class ClaudeFable(Claude):
+    model_name = "claude-fable-5-2"
