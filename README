@@ -1,6 +1,3 @@
-▐   ▖            ▌
-▜▀  ▌ ▛▀▖ ▌ ▌    ▛▀▖ ▝▀▖ ▙▀▖ ▛▀▖ ▞▀▖ ▞▀▘ ▞▀▘
-▐ ▖ ▌ ▌ ▌ ▚▄▌ ▀▀ ▌ ▌ ▞▀▌ ▌   ▌ ▌ ▛▀  ▝▀▖ ▝▀▖
- ▀  ▘ ▘ ▘ ▗▄▘    ▘ ▘ ▝▀▘ ▘   ▘ ▘ ▝▀▘ ▀▀  ▀▀
+just a silly little harness
 
-a minimal harness, sandboxed with linux bubblewrap and seccomp
+sandboxed with linux bubblewrap and seccomp
