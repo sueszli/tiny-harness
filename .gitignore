@@ -1,5 +1,9 @@
 .venv/
 __pycache__/
+logs/
+weights/
+data/
+.claude
 *.egg-info/
 build/
 dist/

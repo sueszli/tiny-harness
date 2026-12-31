@@ -1,6 +1,7 @@
 import importlib.resources
 import stat
 import subprocess
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any, Self, get_args
@@ -35,9 +36,9 @@ def _make_fake_lean(root: Path, version: str) -> Path:
     return root
 
 
-def _scripted_respond(queue: list[Reply], _messages: list[dict[str, Any]], _tools: list[dict[str, object]], *, response_grammar: dict[str, Any] | None = None) -> tuple[Reply, str | None]:
+def _scripted_respond(replies: Iterator[Reply], _messages: list[dict[str, Any]], _tools: list[dict[str, object]], *, response_grammar: dict[str, Any] | None = None) -> tuple[Reply, str | None]:
     _ = response_grammar
-    return queue.pop(0), None
+    return next(replies), None
 
 
 class _ScriptedModel(Model, abstract=True):
@@ -45,7 +46,7 @@ class _ScriptedModel(Model, abstract=True):
 
     def __new__(cls, replies: list[Reply]) -> Self:
         model = object.__new__(cls)
-        model.__dict__["_respond"] = partial(_scripted_respond, list(replies))
+        model.__dict__["_respond"] = partial(_scripted_respond, iter(replies))
         return model
 
 

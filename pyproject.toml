@@ -25,12 +25,597 @@ dependencies = [
     "vllm>=0.31.0",
 ]
 
+[dependency-groups]
+dev = ["ast-grep-cli==0.51.4", "pikepdf==10.18.5", "prek==0.6.2", "pytest==9.2.0", "pytest-mock==3.17.0", "pytest-xdist==3.9.0", "reportlab==5.1.3", "ruff==0.17.3", "vulture==2.16", "pyrefly==1.4.0", "pyright==1.1.414", "types-boltons==26.2.0.20261221", "types-jsonschema==4.26.0.20261006", "with-tempfile==0.1.1"]
+
 [build-system]
 requires = ["setuptools>=80.10.2"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["tiny_harness", "tiny_harness.tools", "tiny_harness.agents", "tiny_harness.llms"]
+[tool.setuptools.packages.find]
+include = ["tiny_harness", "tiny_harness.*"]
+namespaces = true
 
 [tool.setuptools.package-data]
 tiny_harness = ["py.typed", "lean-toolchain", "stage-lean.sh"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 65535
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = ["SLF001", "PLC2701", "E4", "E7", "E9", "F", "I", "ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "ANN205", "ANN206", "B006", "RET505", "RET506", "RET507", "RET508", "PLW0602", "PLW0603", "PLW0604", "TID251", "PLR6301", "RUF012", "B019"]
+ignore = ["E731"]
+isort.split-on-trailing-comma = false
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"argparse".msg = "use click instead of argparse/optparse/tyro/typer"
+"optparse".msg = "use click instead of argparse/optparse/tyro/typer"
+"tyro".msg = "use click instead of argparse/optparse/tyro/typer"
+"typer".msg = "use click instead of argparse/optparse/tyro/typer"
+"dataclasses.dataclass".msg = "use type aliases instead of dataclasses"
+"dataclasses.make_dataclass".msg = "use type aliases instead of make_dataclass"
+"__future__.annotations".msg = "avoid from __future__ import annotations on Python 3.12+"
+"sys.flags.optimize".msg = "do not check sys.flags.optimize"
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
+
+[tool.pyrefly]
+preset = "strict"
+python-version = "3.12"
+search-path = ["."]
+
+[tool.pyright]
+typeCheckingMode = "off"
+reportPrivateUsage = "error"
+exclude = ["**/node_modules", "**/__pycache__", "**/.*"]
+
+[tool.prek]
+default_install_hook_types = ["pre-commit", "pre-push"]
+
+[[tool.prek.repos]]
+repo = "local"
+
+[[tool.prek.repos.hooks]]
+id = "shfmt-fix"
+name = "shfmt fix"
+language = "system"
+entry = "shfmt -ln bash -i 4 -ci -w"
+files = "\\.sh$"
+types = ["file"]
+groups = ["fix"]
+stages = ["manual"]
+
+[[tool.prek.repos.hooks]]
+id = "ruff-isort-fix"
+name = "ruff isort fix"
+language = "system"
+entry = "uv run --frozen ruff check --select I --fix"
+types = ["python"]
+groups = ["fix"]
+stages = ["manual"]
+
+[[tool.prek.repos.hooks]]
+id = "shfmt"
+name = "shfmt"
+language = "system"
+entry = "shfmt -ln bash -i 4 -ci -d"
+files = "\\.sh$"
+types = ["file"]
+stages = ["pre-commit", "manual"]
+
+[[tool.prek.repos.hooks]]
+id = "ruff-check"
+name = "ruff check"
+language = "system"
+entry = "uv run --frozen ruff check --ignore-noqa"
+types = ["python"]
+stages = ["pre-commit", "manual"]
+
+[[tool.prek.repos.hooks]]
+id = "ast-grep"
+name = "ast-grep style rules"
+language = "system"
+types = ["python"]
+verbose = true
+stages = ["pre-commit", "manual"]
+entry = '''
+uv run --frozen ast-grep scan --report-style short --inline-rules '
+{id: no-comment, language: python, severity: error, message: "remove comment", rule: {kind: comment}}
+---
+{id: no-docstring, language: python, severity: error, message: "remove docstring or standalone string", rule: {kind: expression_statement, has: {any: [{kind: string}, {kind: concatenated_string}]}}}
+---
+{id: no-raise, language: python, severity: error, message: "use assert instead of raise", rule: {kind: raise_statement}}
+---
+{id: no-nonlocal, language: python, severity: error, message: "pass and return explicitly instead of nonlocal", rule: {kind: nonlocal_statement}}
+---
+{id: no-nested-ternary, language: python, severity: error, message: "avoid nested ternary, use local var or if/match", rule: {kind: conditional_expression, has: {kind: conditional_expression, stopBy: end}}}
+---
+{id: no-dataclass, language: python, severity: error, message: "use type aliases instead of dataclasses", rule: {any: [{kind: decorator, any: [{pattern: "@dataclass"}, {pattern: "@dataclass($$$)"}]}, {pattern: "dataclass($$$)"}, {pattern: "make_dataclass($$$)"}]}}
+---
+{id: function-length, language: python, severity: error, message: "function exceeds 25 code lines", rule: {kind: function_definition, regex: "^(?:[ \\t]*\\r?\\n)*(?:[^\\r\\n]*\\S[^\\r\\n]*\\r?\\n(?:[ \\t]*\\r?\\n)*){25}[^\\r\\n]*\\S"}}
+---
+{id: class-length, language: python, severity: error, message: "class exceeds 600 code lines", rule: {kind: class_definition, regex: "^(?:[ \\t]*\\r?\\n)*(?:[^\\r\\n]*\\S[^\\r\\n]*\\r?\\n(?:[ \\t]*\\r?\\n)*){600}[^\\r\\n]*\\S"}}
+---
+id: missing-new
+language: python
+severity: error
+ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+message: "class must define __new__"
+rule: {kind: class_definition, not: {has: {field: body, has: {kind: function_definition, all: [{has: {field: name, regex: "^__new__$"}}, {not: {regex: "^async\\b"}}]}}}}
+---
+id: missing-new-stateful
+language: python
+severity: error
+files: ["tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+message: "class must define __new__"
+rule: {kind: class_definition, all: [{not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^(Sandbox|_PdfReader)$"}}]}}, {not: {has: {field: body, has: {kind: function_definition, all: [{has: {field: name, regex: "^__new__$"}}, {not: {regex: "^async\\b"}}]}}}}]}
+---
+id: non-static-method
+language: python
+severity: error
+ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+message: "use def __new__, def __init_subclass__ or @staticmethod"
+utils:
+  cls-body: {kind: block, inside: {kind: class_definition, not: {inside: {kind: function_definition, stopBy: end}}}}
+rule:
+  any:
+    - {kind: function_definition, inside: {matches: cls-body}, any: [{regex: "^async\\b"}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}]}
+    - {kind: decorated_definition, inside: {matches: cls-body}, has: {kind: function_definition}, any: [{has: {kind: decorator, regex: "^@(classmethod|property)(\\b|\\()"}}, {not: {has: {kind: decorator, regex: "^@staticmethod$"}}}]}
+---
+id: non-static-method-stateful
+language: python
+severity: error
+files: ["tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+message: "use def __new__, def __init_subclass__ or @staticmethod"
+utils:
+  cls-body: {kind: block, inside: {kind: class_definition, all: [{not: {inside: {kind: function_definition, stopBy: end}}}, {not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^(Sandbox|_PdfReader)$"}}]}}]}}
+rule:
+  any:
+    - {kind: function_definition, inside: {matches: cls-body}, any: [{regex: "^async\\b"}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}]}
+    - {kind: decorated_definition, inside: {matches: cls-body}, has: {kind: function_definition}, any: [{has: {kind: decorator, regex: "^@(classmethod|property)(\\b|\\()"}}, {not: {has: {kind: decorator, regex: "^@staticmethod$"}}}]}
+---
+id: class-method-order
+language: python
+severity: error
+message: "define private methods before public methods"
+utils:
+  priv: {any: [&pr {kind: function_definition, has: {field: name, all: [{regex: "^_"}, {not: {regex: "^__.+__$"}}]}}, {kind: decorated_definition, has: *pr}]}
+  pub: {any: [&pu {kind: function_definition, has: {field: name, regex: "^[A-Za-z]"}}, {kind: decorated_definition, has: *pu}]}
+rule: {matches: priv, inside: {kind: block, inside: {kind: class_definition}}, follows: {stopBy: end, matches: pub}}
+---
+id: no-module-global
+language: python
+severity: error
+message: "avoid module-scope bindings"
+utils:
+  case-cap: {any: [{kind: as_pattern}, {kind: splat_pattern, has: {kind: identifier}}, {kind: dotted_name, regex: "^[^.]+$", not: {inside: {kind: class_pattern}}}]}
+rule:
+  not: {inside: {stopBy: end, any: [{kind: function_definition}, {kind: class_definition}]}}
+  any:
+    - {kind: assignment}
+    - {kind: augmented_assignment}
+    - {kind: delete_statement}
+    - {kind: for_statement}
+    - {kind: named_expression}
+    - {kind: as_pattern, inside: {kind: with_clause, stopBy: end}}
+    - {kind: except_clause, has: {field: value, kind: as_pattern}}
+    - {kind: case_pattern, inside: {kind: case_clause}, has: {stopBy: end, matches: case-cap}}
+---
+id: no-custom-exception
+language: python
+severity: error
+message: "use assert instead of custom exceptions"
+utils:
+  builtin-exc: {regex: "^(BaseException(Group)?|Exception(Group)?|GeneratorExit|KeyboardInterrupt|SystemExit|Stop(Async)?Iteration|(Arithmetic|Assertion|Attribute|BlockingIO|BrokenPipe|Buffer|ChildProcess|Connection(Aborted|Refused|Reset)?|EOF|Environment|File(Exists|NotFound)|FloatingPoint|IO|Import|Indentation|Index|Interrupted|IsADirectory|Key|Lookup|Memory|ModuleNotFound|Name|NotADirectory|NotImplemented|OS|Overflow|Permission|ProcessLookup|Recursion|Reference|Runtime|Syntax|System|Tab|Timeout|Type|UnboundLocal|Unicode(Decode|Encode|Translate)?|Value|ZeroDivision)Error|(Bytes|Deprecation|Encoding|Future|Import|PendingDeprecation|Resource|Runtime|Syntax|Unicode|User)?Warning)$"}
+  exc-direct:
+    any:
+      - {kind: identifier, matches: builtin-exc}
+      - {kind: attribute, all: [{has: {field: object, kind: identifier, regex: &bi "^builtins$"}}, {has: {field: attribute, matches: builtin-exc}}]}
+      - {kind: attribute, all: [{has: {field: object, kind: identifier, pattern: $B}}, {has: {field: attribute, matches: builtin-exc}}, {inside: {kind: module, stopBy: end, has: {stopBy: end, kind: import_statement, has: {kind: aliased_import, all: [{has: {field: name, regex: *bi}}, {has: {field: alias, pattern: $B}}]}}}}]}
+      - {kind: identifier, pattern: $BI, inside: {kind: module, stopBy: end, has: {stopBy: end, kind: import_from_statement, all: [{has: {field: module_name, regex: *bi}}, {has: {kind: aliased_import, all: [{has: {field: name, matches: builtin-exc}}, {has: {field: alias, pattern: $BI}}]}}]}}}
+  exc-hop1: {any: [{matches: exc-direct}, {kind: identifier, pattern: $E1, inside: {kind: module, stopBy: end, has: {stopBy: end, any: [{kind: assignment, all: [{has: {field: left, kind: identifier, pattern: $E1}}, {has: {field: right, matches: exc-direct}}]}, {kind: class_definition, all: [{has: {field: name, pattern: $E1}}, {has: {field: superclasses, has: {matches: exc-direct}}}]}]}}}]}
+  exc-ref: {any: [{matches: exc-hop1}, {kind: identifier, pattern: $E2, inside: {kind: module, stopBy: end, has: {stopBy: end, any: [{kind: assignment, all: [{has: {field: left, kind: identifier, pattern: $E2}}, {has: {field: right, matches: exc-hop1}}]}, {kind: class_definition, all: [{has: {field: name, pattern: $E2}}, {has: {field: superclasses, has: {matches: exc-hop1}}}]}]}}}]}
+rule:
+  any:
+    - {kind: class_definition, has: {field: superclasses, has: {matches: exc-ref}}}
+    - {kind: call, all: [{has: {field: function, kind: identifier, regex: "^type$"}}, {has: {field: arguments, has: {nthChild: 2, any: [{kind: tuple}, {kind: list}], has: {matches: exc-ref}}}}]}
+---
+id: no-optimize-check
+language: python
+severity: error
+message: "do not probe -O or assertion state"
+utils:
+  zero-int: {kind: integer, regex: "^0([xXoObB]0(_?0)*|(_?0)*)[jJ]?$"}
+  zero-flt: {kind: float, regex: "^(0(_?0)*\\.?(0(_?0)*)?|\\.0(_?0)*)([eE][+-]?[0-9_]+)?[jJ]?$"}
+  empty-str: {kind: string, not: {has: {any: [{kind: string_content}, {kind: interpolation}, {kind: escape_sequence}]}}}
+  truthy-lit: {any: [{kind: "true"}, {kind: integer, not: {matches: zero-int}}, {kind: float, not: {matches: zero-flt}}, {kind: string, has: {any: [{kind: string_content}, {kind: escape_sequence}]}}, {kind: list, not: {regex: &el "^\\[\\s*\\]$"}}, {kind: tuple, not: {regex: &et "^\\(\\s*\\)$"}}, {kind: dictionary, not: {regex: &ed "^\\{\\s*\\}$"}}, {kind: set}, {kind: parenthesized_expression, has: {matches: truthy-lit}}]}
+  falsy-lit: {any: [{kind: "false"}, {kind: "none"}, {matches: zero-int}, {matches: zero-flt}, {matches: empty-str}, {kind: list, regex: *el}, {kind: tuple, regex: *et}, {kind: dictionary, regex: *ed}, {kind: unary_operator, regex: "^[+-]", has: {field: argument, matches: falsy-lit}}, {kind: parenthesized_expression, has: {matches: falsy-lit}}, {kind: not_operator, has: {field: argument, matches: truthy-lit}}]}
+rule:
+  any:
+    - {kind: identifier, regex: "^__debug__$"}
+    - {kind: string, has: {kind: string_content, regex: "^PYTHONOPTIMIZE$"}, not: {has: {kind: escape_sequence}}}
+    - {pattern: "$X.flags.optimize"}
+    - {pattern: "flags.optimize"}
+    - kind: try_statement
+      all:
+        - {has: {field: body, has: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, kind: assert_statement, has: {nthChild: 1, matches: falsy-lit}}}}
+        - {has: {kind: except_clause, any: [{not: {has: {field: value, regex: "."}}}, {has: {field: value, any: [&ae {kind: identifier, regex: "^(AssertionError|Exception|BaseException)$"}, {has: {stopBy: {kind: as_pattern_target}, all: [*ae]}}]}}]}}
+---
+id: top-level-import
+language: python
+severity: error
+message: "move imports to module top level"
+rule:
+  all:
+    - {any: [{kind: import_statement}, {kind: import_from_statement}]}
+    - {not: {inside: {kind: module}}}
+    - {not: {inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, kind: try_statement, has: {kind: except_clause, has: {stopBy: end, kind: identifier, regex: "^(ImportError|ModuleNotFoundError)$"}}}}}
+---
+id: entrypoint-order
+language: python
+severity: error
+message: "keep main() and __main__ guard last"
+utils:
+  main-fn: {any: [&mf {kind: function_definition, has: {field: name, regex: "^main$"}}, {kind: decorated_definition, has: *mf}]}
+  main-guard: {kind: if_statement, any: [{has: {field: condition, pattern: "__name__ == \"__main__\""}}, {has: {field: condition, pattern: "\"__main__\" == __name__"}}]}
+rule:
+  inside: {kind: module}
+  any:
+    - {any: [{kind: function_definition}, {kind: decorated_definition, has: {kind: function_definition}}], follows: {stopBy: end, matches: main-fn}}
+    - {any: [{kind: function_definition}, {kind: class_definition}, {kind: decorated_definition}, {kind: expression_statement}, {kind: if_statement}, {kind: import_statement}, {kind: import_from_statement}, {kind: assert_statement}, {kind: pass_statement}, {kind: for_statement}, {kind: while_statement}, {kind: try_statement}, {kind: with_statement}, {kind: match_statement}], follows: {stopBy: end, matches: main-guard}}
+---
+id: nested-function
+language: python
+severity: error
+message: "nested def must be simple single-statement (1-2 lines)"
+rule:
+  kind: function_definition
+  inside: {kind: function_definition, stopBy: end}
+  any:
+    - {inside: {kind: class_definition, stopBy: {kind: function_definition}}}
+    - {inside: {kind: decorated_definition}}
+    - {has: {field: body, has: {nthChild: 2}}}
+    - {has: {field: body, has: {any: [{kind: if_statement}, {kind: for_statement}, {kind: while_statement}, {kind: with_statement}, {kind: try_statement}, {kind: match_statement}, {kind: function_definition}, {kind: class_definition}]}}}
+    - {regex: "^(?:[ \\t]*\\r?\\n)*(?:[^\\r\\n]*\\S[^\\r\\n]*\\r?\\n(?:[ \\t]*\\r?\\n)*){2}[^\\r\\n]*\\S"}
+---
+id: nesting-depth
+language: python
+severity: error
+message: "control nesting depth exceeds 2"
+utils:
+  ctrl: {any: [{kind: if_statement}, {kind: while_statement}, {kind: try_statement}, {kind: match_statement}]}
+  scope: {any: [{kind: function_definition}, {kind: class_definition}]}
+rule: {matches: ctrl, inside: {stopBy: {matches: scope}, matches: ctrl, inside: {stopBy: {matches: scope}, matches: ctrl}}}
+---
+id: no-mutable-default-extra
+language: python
+severity: error
+message: "avoid mutable default argument"
+utils:
+  mut-ctor: {regex: "^(bytearray|defaultdict|OrderedDict|Counter|deque)$"}
+rule:
+  any: [{kind: default_parameter}, {kind: typed_default_parameter}]
+  has: {field: value, any: [{kind: list_comprehension}, {kind: dictionary_comprehension}, {kind: set_comprehension}, {kind: call, has: {field: function, any: [{kind: identifier, matches: mut-ctor}, {kind: attribute, has: {field: attribute, matches: mut-ctor}}]}}]}
+---
+id: helper-order
+language: python
+severity: error
+message: "define helper $CALLEE before $CALLER"
+utils:
+  param-c: {any: [&ic {kind: identifier, pattern: $CALLEE}, {kind: typed_parameter, has: {any: [*ic, {kind: list_splat_pattern, has: *ic}, {kind: dictionary_splat_pattern, has: *ic}]}}, {kind: default_parameter, has: {field: name, pattern: $CALLEE}}, {kind: typed_default_parameter, has: {field: name, pattern: $CALLEE}}, {kind: list_splat_pattern, has: *ic}, {kind: dictionary_splat_pattern, has: *ic}]}
+  lhs-c: {any: [*ic, {any: [{kind: pattern_list}, {kind: tuple_pattern}, {kind: list_pattern}], has: {stopBy: end, all: [*ic]}}]}
+  local-bind-c:
+    any:
+      - {any: [{kind: assignment}, {kind: for_statement}], has: {field: left, matches: lhs-c}}
+      - {kind: as_pattern_target, has: {stopBy: end, all: [*ic]}}
+      - {kind: named_expression, has: {field: name, all: [*ic]}}
+      - {any: [{kind: import_statement}, {kind: import_from_statement}], has: {any: [{kind: dotted_name, regex: "^[^.]+$", has: *ic}, {kind: aliased_import, has: {field: alias, pattern: $CALLEE}}]}}
+      - {kind: case_pattern, inside: {kind: case_clause}, has: {stopBy: end, any: [{kind: as_pattern, has: *ic}, {kind: splat_pattern, has: *ic}, {kind: dotted_name, regex: "^[^.]+$", not: {inside: {kind: class_pattern}}, has: *ic}]}}
+      - {any: [{kind: function_definition}, {kind: class_definition}], has: {field: name, pattern: $CALLEE}}
+  callee-to-m1: {precedes: {stopBy: end, any: [&cm {kind: function_definition, all: [{has: {field: name, pattern: $CALLEE}}, {has: {stopBy: end, pattern: "$M1($$$)"}}]}, {kind: decorated_definition, has: *cm}]}}
+  fn-m1-to-caller: {any: [&f1 {kind: function_definition, all: [{has: {field: name, pattern: $M1}}, {has: {stopBy: end, pattern: "$CALLER($$$)"}}]}, {kind: decorated_definition, has: *f1}]}
+  fn-m1-to-m2: {any: [&f2 {kind: function_definition, all: [{has: {field: name, pattern: $M1}}, {has: {stopBy: end, pattern: "$M2($$$)"}}]}, {kind: decorated_definition, has: *f2}]}
+  fn-m2-to-caller: {any: [&f3 {kind: function_definition, all: [{has: {field: name, pattern: $M2}}, {has: {stopBy: end, pattern: "$CALLER($$$)"}}]}, {kind: decorated_definition, has: *f3}]}
+  later-fn: {kind: function_definition, all: [{has: {field: name, pattern: $CALLEE}}, {not: {has: {stopBy: end, pattern: "$CALLER($$$)"}}}]}
+  cycle3: {all: [{matches: callee-to-m1}, {inside: {has: {matches: fn-m1-to-caller}}}]}
+  cycle4: {all: [{matches: callee-to-m1}, {inside: {has: {matches: fn-m1-to-m2}}}, {inside: {has: {matches: fn-m2-to-caller}}}]}
+  caller-fn: {kind: function_definition, all: [{has: {field: name, pattern: $CALLER}}, {not: {has: {field: parameters, has: {matches: param-c}}}}, {not: {has: {field: body, has: {stopBy: {kind: class_definition}, matches: local-bind-c}}}}]}
+  caller-item:
+    all:
+      - {any: [{matches: caller-fn}, {kind: decorated_definition, has: {matches: caller-fn}}]}
+      - {inside: {any: [{kind: module}, {kind: block, inside: {kind: function_definition}}]}}
+      - {precedes: {stopBy: end, any: [{matches: later-fn}, {kind: decorated_definition, has: {matches: later-fn}}]}}
+      - {not: {any: [{matches: cycle3}, {matches: cycle4}]}}
+rule:
+  all:
+    - {kind: call, has: {field: function, all: [*ic]}}
+    - {not: {inside: {stopBy: end, any: [{kind: function_definition, has: {field: parameters, has: {matches: param-c}}}, {kind: lambda, has: {field: parameters, has: {matches: param-c}}}, {any: [{kind: list_comprehension}, {kind: set_comprehension}, {kind: dictionary_comprehension}, {kind: generator_expression}], has: {kind: for_in_clause, has: {field: left, matches: lhs-c}}}]}}}
+    - {inside: {stopBy: end, matches: caller-item}}
+---
+id: prefer-match
+language: python
+severity: error
+message: "use match $X for repeated dispatch"
+utils:
+  inst-cond: {any: [{pattern: "isinstance($X, $_)"}, {kind: boolean_operator, all: [{has: {field: operator, regex: "^and$"}}, {has: {field: left, matches: inst-cond}}]}]}
+  cmp-cond: {any: [{matches: inst-cond}, {pattern: "$X == $_"}, {pattern: "$X is $_"}, {pattern: "$X in $_"}, {kind: boolean_operator, all: [{has: {field: operator, regex: "^and$"}}, {has: {field: left, matches: cmp-cond}}]}]}
+  inst: {has: {field: condition, matches: inst-cond}}
+  cmp: {has: {field: condition, matches: cmp-cond}}
+  term-if: {kind: if_statement, all: [{not: {has: {any: [{kind: elif_clause}, {kind: else_clause}]}}}, {has: {field: consequence, has: {any: [{kind: return_statement}, {kind: break_statement}, {kind: continue_statement}, {kind: raise_statement}], not: {precedes: {stopBy: end, regex: "."}}}}}]}
+  term-inst: {all: [{matches: term-if}, {matches: inst}]}
+  term-cmp: {all: [{matches: term-if}, {matches: cmp}]}
+rule:
+  kind: if_statement
+  any:
+    - {all: [{matches: inst}, {has: {kind: elif_clause, matches: inst, follows: {stopBy: end, kind: elif_clause, matches: inst}}}]}
+    - {all: [{matches: cmp}, {has: {kind: elif_clause, matches: cmp, follows: {stopBy: end, kind: elif_clause, matches: cmp, follows: {stopBy: end, kind: elif_clause, matches: cmp}}}}]}
+    - {all: [{matches: term-inst}, {not: {follows: {matches: term-inst}}}, {precedes: {matches: term-inst, precedes: {matches: term-inst}}}]}
+    - {all: [{matches: term-cmp}, {not: {follows: {matches: term-cmp}}}, {precedes: {matches: term-cmp, precedes: {matches: term-cmp, precedes: {matches: term-cmp}}}}]}
+---
+id: no-input-mutation
+language: python
+severity: error
+message: "do not mutate input $P"
+utils:
+  param-p: {any: [&ip {kind: identifier, pattern: $P}, {kind: typed_parameter, has: {any: [*ip, {kind: list_splat_pattern, has: *ip}, {kind: dictionary_splat_pattern, has: *ip}]}}, {kind: default_parameter, has: {field: name, pattern: $P}}, {kind: typed_default_parameter, has: {field: name, pattern: $P}}, {kind: list_splat_pattern, has: *ip}, {kind: dictionary_splat_pattern, has: *ip}]}
+  root-p: {any: [*ip, {kind: attribute, has: {field: object, matches: root-p}}, {kind: subscript, all: [{has: {field: value, matches: root-p}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  target-p: {any: [{kind: subscript, has: {field: value, matches: root-p}}, {kind: attribute, has: {field: object, matches: root-p}}]}
+  mut-m: {regex: "^(append|extend|insert|pop|remove|clear|reverse|sort|add|discard|update|popitem|setdefault|intersection_update|difference_update|symmetric_difference_update|appendleft|extendleft|popleft|rotate)$"}
+  mut-p:
+    any:
+      - {any: [{kind: assignment}, {kind: augmented_assignment}], has: {field: left, matches: target-p}}
+      - {kind: delete_statement, has: {matches: target-p}}
+      - {kind: call, all: [{has: {field: function, kind: identifier, regex: "^(setattr|delattr)$"}}, {has: {field: arguments, has: {nthChild: 1, matches: root-p}}}]}
+      - {kind: call, has: {field: function, kind: attribute, all: [{has: {field: object, matches: root-p}}, {has: {field: attribute, matches: mut-m}}]}}
+  safe-rebind-p: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ip]}}, {has: {field: right, not: {matches: root-p}}}]}}, {kind: delete_statement, has: *ip}]}
+  meth: {any: [{inside: &cb {kind: block, inside: {kind: class_definition}}}, {inside: {kind: decorated_definition, all: [{inside: *cb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
+  self-fn: {kind: function_definition, all: [{matches: meth}, {not: {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &sr "^self$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *sr}}]}}}]}
+  cls-fn: {kind: function_definition, all: [{matches: meth}, {any: [{has: {field: name, regex: "^__new__$"}}, {all: [{inside: *cb}, {not: {regex: "^async\\b"}}, {has: {field: name, regex: "^__init_subclass__$"}}]}, {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}]}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &cr "^cls$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *cr}}]}}}]}
+  recv-assign: {kind: assignment, any: [{has: {field: left, kind: attribute, has: {field: object, kind: identifier, regex: *sr}}, inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: self-fn}}, {has: {field: left, kind: attribute, has: {field: object, kind: identifier, regex: *cr}}, inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: cls-fn}}]}
+rule:
+  all:
+    - {matches: mut-p}
+    - {not: {matches: recv-assign}}
+    - {inside: {kind: function_definition, stopBy: end, has: {field: parameters, has: {matches: param-p}}}}
+    - {not: {inside: {stopBy: {kind: function_definition}, follows: {stopBy: end, matches: safe-rebind-p}}}}
+---
+id: no-receiver-mutation
+language: python
+severity: error
+ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+message: "do not mutate input $P"
+utils:
+  meth: {any: [{inside: &cb {kind: block, inside: {kind: class_definition}}}, {inside: {kind: decorated_definition, all: [{inside: *cb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
+  self-fn: {kind: function_definition, all: [{matches: meth}, {not: {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &sr "^self$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *sr}}]}}}]}
+  cls-fn: {kind: function_definition, all: [{matches: meth}, {any: [{has: {field: name, regex: "^__new__$"}}, {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}]}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &cr "^cls$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *cr}}]}}}]}
+  root-p: {any: [&ip {kind: identifier, pattern: $P}, {kind: attribute, has: {field: object, matches: root-p}}, {kind: subscript, all: [{has: {field: value, matches: root-p}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  safe-rebind-p: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ip]}}, {has: {field: right, not: {matches: root-p}}}]}}, {kind: delete_statement, has: *ip}]}
+rule: {kind: assignment, all: [{any: [{has: {field: left, kind: attribute, has: {field: object, kind: identifier, pattern: $P, regex: *sr}}, inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: self-fn}}, {has: {field: left, kind: attribute, has: {field: object, kind: identifier, pattern: $P, regex: *cr}}, inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: cls-fn}}]}, {not: {inside: {stopBy: {kind: function_definition}, follows: {stopBy: end, matches: safe-rebind-p}}}}]}
+---
+id: no-receiver-mutation-stateful
+language: python
+severity: error
+files: ["tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+message: "do not mutate input $P"
+utils:
+  meth: {any: [{inside: &cb {kind: block, inside: {kind: class_definition}}}, {inside: {kind: decorated_definition, all: [{inside: *cb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
+  self-meth: {any: [{inside: &scb {kind: block, inside: {kind: class_definition, not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^(Sandbox|_PdfReader)$"}}]}}}}, {inside: {kind: decorated_definition, all: [{inside: *scb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
+  self-fn: {kind: function_definition, all: [{matches: self-meth}, {not: {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &sr "^self$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *sr}}]}}}]}
+  cls-fn: {kind: function_definition, all: [{matches: meth}, {any: [{has: {field: name, regex: "^__new__$"}}, {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}]}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &cr "^cls$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *cr}}]}}}]}
+  root-p: {any: [&ip {kind: identifier, pattern: $P}, {kind: attribute, has: {field: object, matches: root-p}}, {kind: subscript, all: [{has: {field: value, matches: root-p}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  safe-rebind-p: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ip]}}, {has: {field: right, not: {matches: root-p}}}]}}, {kind: delete_statement, has: *ip}]}
+rule: {kind: assignment, all: [{any: [{has: {field: left, kind: attribute, has: {field: object, kind: identifier, pattern: $P, regex: *sr}}, inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: self-fn}}, {has: {field: left, kind: attribute, has: {field: object, kind: identifier, pattern: $P, regex: *cr}}, inside: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: cls-fn}}]}, {not: {inside: {stopBy: {kind: function_definition}, follows: {stopBy: end, matches: safe-rebind-p}}}}]}
+---
+id: trivial-override
+language: python
+severity: error
+files: ["tiny_harness/llms/**"]
+message: "remove trivial super().$M override"
+utils:
+  any-p: {any: [{kind: identifier}, {kind: typed_parameter}, {kind: default_parameter}, {kind: typed_default_parameter}, {kind: list_splat_pattern}, {kind: dictionary_splat_pattern}]}
+  pr: {any: [{kind: identifier}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier}}]}
+  pa: {any: [&a {kind: identifier, pattern: $A}, {kind: typed_parameter, has: {nthChild: 1, all: [*a]}}]}
+  pb: {any: [&b {kind: identifier, pattern: $B}, {kind: typed_parameter, has: {nthChild: 1, all: [*b]}}]}
+  pc: {any: [&c {kind: identifier, pattern: $C}, {kind: typed_parameter, has: {nthChild: 1, all: [*c]}}]}
+  ps: {any: [&s {kind: list_splat_pattern, has: *a}, {kind: typed_parameter, has: *s}]}
+  pk: {any: [&k {kind: dictionary_splat_pattern, has: {kind: identifier, pattern: $K}}, {kind: typed_parameter, has: *k}]}
+  ret: {any: [{not: {regex: "^async\\b"}, has: {field: body, all: [{not: {has: {nthChild: 2}}}, {has: {kind: return_statement, has: {kind: call}}}]}}, {all: [{not: {regex: "^async\\b"}}, {has: {field: name, regex: "^__init__$"}}, {has: {field: body, all: [{not: {has: {nthChild: 2}}}, {has: {kind: expression_statement, has: {kind: call}}}]}}]}, {regex: "^async\\b", has: {field: body, all: [{not: {has: {nthChild: 2}}}, {has: {kind: return_statement, has: {kind: await, has: {kind: call}}}}]}}]}
+rule:
+  kind: function_definition
+  all:
+    - {any: [{inside: &cb {kind: block, inside: {kind: class_definition}}}, {inside: {kind: decorated_definition, all: [{inside: *cb}, {not: {has: {kind: decorator, not: {regex: "^@((typing\\.)?override|classmethod)$"}}}}]}}]}
+    - {has: {field: name, pattern: $M}}
+    - {matches: ret}
+    - any:
+        - {all: [{has: {field: parameters, all: [{has: {nthChild: 1, matches: pr}}, {not: {has: &p2 {matches: any-p, follows: {stopBy: end, matches: any-p}}}}]}}, {has: {field: body, has: {stopBy: {kind: call}, pattern: "super().$M()"}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: pa, follows: {stopBy: end, matches: pr}}}, {not: {has: &p3 {matches: any-p, follows: {stopBy: end, all: [*p2]}}}}]}}, {has: {field: body, has: {stopBy: {kind: call}, any: [{pattern: "super().$M($A)"}, {pattern: "super().$M($A=$A)"}]}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: pb, follows: {stopBy: end, matches: pa, follows: {stopBy: end, matches: pr}}}}, {not: {has: &p4 {matches: any-p, follows: {stopBy: end, all: [*p3]}}}}]}}, {has: {field: body, has: {stopBy: {kind: call}, any: [{pattern: "super().$M($A, $B)"}, {pattern: "super().$M($A, $B=$B)"}, {pattern: "super().$M($A=$A, $B=$B)"}]}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: pc, follows: {stopBy: end, matches: pb, follows: {stopBy: end, matches: pa, follows: {stopBy: end, matches: pr}}}}}, {not: {has: {matches: any-p, follows: {stopBy: end, all: [*p4]}}}}]}}, {has: {field: body, has: {stopBy: {kind: call}, pattern: "super().$M($A, $B, $C)"}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: ps, follows: {stopBy: end, matches: pr}}}, {not: {has: *p3}}]}}, {has: {field: body, has: {stopBy: {kind: call}, pattern: "super().$M(*$A)"}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: pk, follows: {stopBy: end, matches: pr}}}, {not: {has: *p3}}]}}, {has: {field: body, has: {stopBy: {kind: call}, pattern: "super().$M(**$K)"}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: pk, follows: {stopBy: end, matches: ps, follows: {stopBy: end, matches: pr}}}}, {not: {has: *p4}}]}}, {has: {field: body, has: {stopBy: {kind: call}, pattern: "super().$M(*$A, **$K)"}}}]}
+---
+id: redundant-class-attr
+language: python
+severity: error
+files: ["tiny_harness/llms/**"]
+message: "remove redundant class attribute $ATTR repeating $BASE"
+utils:
+  lit: {any: [{kind: integer}, {kind: float}, {kind: "true"}, {kind: "false"}, {kind: "none"}, {kind: string, not: {has: {kind: interpolation}}}, {kind: concatenated_string, not: {has: {stopBy: end, kind: interpolation}}}]}
+  const: {any: [{matches: lit}, {kind: unary_operator, has: {field: argument, matches: const}}, {kind: binary_operator, all: [{has: {field: left, matches: const}}, {has: {field: right, matches: const}}]}, {kind: parenthesized_expression, has: {matches: const}}, {kind: tuple, not: {has: {pattern: $_, not: {matches: const}}}}, {kind: dictionary, all: [{has: {kind: pair}}, {not: {has: {kind: dictionary_splat}}}, {not: {has: {kind: pair, any: [{has: {field: key, not: {matches: const}}}, {has: {field: value, not: {matches: const}}}]}}}]}]}
+  attr-asgn: {kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, kind: identifier, pattern: $ATTR}}, {has: {field: right, matches: const, pattern: $VAL}}]}}
+  base-cls: {kind: class_definition, all: [{has: {field: name, kind: identifier, pattern: $BASE}}, {has: {field: body, has: {all: [{matches: attr-asgn}, {not: {precedes: {stopBy: end, kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, kind: identifier, pattern: $ATTR}}, {has: {field: right, regex: "."}}]}}}}]}}}]}
+  prev-base: {follows: {stopBy: end, any: [{matches: base-cls}, {kind: decorated_definition, has: {matches: base-cls}}]}}
+rule: {all: [{matches: attr-asgn}, {inside: {kind: block, inside: {kind: class_definition, all: [{has: {field: superclasses, has: {nthChild: 1, kind: identifier, pattern: $BASE}}}, {any: [{matches: prev-base}, {inside: {kind: decorated_definition, matches: prev-base}}]}]}}}]}
+---
+id: no-input-mutation-aug
+language: python
+severity: error
+message: "do not update input $P in place"
+utils:
+  immut: {regex: "^(int|float|bool|str|bytes|tuple|frozenset|complex|None)(\\[.*\\])?$"}
+  mut-param-p: {any: [&ip {kind: identifier, pattern: $P}, {kind: default_parameter, has: {field: name, pattern: $P}}, {all: [{kind: typed_parameter}, {has: {any: [*ip, {kind: list_splat_pattern, has: *ip}, {kind: dictionary_splat_pattern, has: *ip}]}}, {not: {has: {field: type, matches: immut}}}]}, {all: [{kind: typed_default_parameter}, {has: {field: name, pattern: $P}}, {not: {has: {field: type, matches: immut}}}]}]}
+  root-p: {any: [*ip, {kind: attribute, has: {field: object, matches: root-p}}, {kind: subscript, all: [{has: {field: value, matches: root-p}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  safe-rebind-p: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ip]}}, {has: {field: right, not: {matches: root-p}}}]}}, {kind: delete_statement, has: *ip}]}
+rule:
+  all:
+    - {kind: augmented_assignment, has: {field: left, all: [*ip]}}
+    - {inside: {kind: function_definition, stopBy: end, has: {field: parameters, has: {matches: mut-param-p}}}}
+    - {not: {inside: {stopBy: {kind: function_definition}, follows: {stopBy: end, matches: safe-rebind-p}}}}
+---
+id: no-input-mutation-alias
+language: python
+severity: error
+message: "do not mutate aliased input $P via $A"
+utils:
+  param-p: {any: [&ip {kind: identifier, pattern: $P}, {kind: typed_parameter, has: {any: [*ip, {kind: list_splat_pattern, has: *ip}, {kind: dictionary_splat_pattern, has: *ip}]}}, {kind: default_parameter, has: {field: name, pattern: $P}}, {kind: typed_default_parameter, has: {field: name, pattern: $P}}, {kind: list_splat_pattern, has: *ip}, {kind: dictionary_splat_pattern, has: *ip}]}
+  immut: {regex: "^(int|float|bool|str|bytes|tuple|frozenset|complex|None)(\\[.*\\])?$"}
+  immut-param-p: {any: [{all: [{kind: typed_parameter}, {has: *ip}, {has: {field: type, matches: immut}}]}, {all: [{kind: typed_default_parameter}, {has: {field: name, pattern: $P}}, {has: {field: type, matches: immut}}]}]}
+  root-p: {any: [*ip, {kind: attribute, has: {field: object, matches: root-p}}, {kind: subscript, all: [{has: {field: value, matches: root-p}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  root-a: {any: [&ia {kind: identifier, pattern: $A}, {kind: attribute, has: {field: object, matches: root-a}}, {kind: subscript, all: [{has: {field: value, matches: root-a}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  root-b: {any: [&ib {kind: identifier, pattern: $B}, {kind: attribute, has: {field: object, matches: root-b}}, {kind: subscript, all: [{has: {field: value, matches: root-b}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  root-c: {any: [&ic {kind: identifier, pattern: $C}, {kind: attribute, has: {field: object, matches: root-c}}, {kind: subscript, all: [{has: {field: value, matches: root-c}}, {not: {has: {field: subscript, kind: slice}}}]}]}
+  rhs-p: {any: [{matches: root-p}, {kind: conditional_expression, has: {matches: root-p}}]}
+  rhs-b: {any: [{matches: root-b}, {kind: conditional_expression, has: {matches: root-b}}]}
+  rhs-c: {any: [{matches: root-c}, {kind: conditional_expression, has: {matches: root-c}}]}
+  lhs-a: {any: [*ia, {any: [{kind: pattern_list}, {kind: tuple_pattern}, {kind: list_pattern}], has: {stopBy: end, all: [*ia]}}]}
+  assign-a: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, matches: lhs-a}}, &r1 {has: {field: right, regex: "."}}]}}, {kind: delete_statement, has: *ia}]}
+  assign-b: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ib]}}, *r1]}}, {kind: delete_statement, has: *ib}]}
+  assign-c: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ic]}}, *r1]}}, {kind: delete_statement, has: *ic}]}
+  safe-rebind-p: {any: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ip]}}, {has: {field: right, not: {matches: root-p}}}]}}, {kind: delete_statement, has: *ip}]}
+  p-rebound: {any: [{follows: {stopBy: end, matches: safe-rebind-p}}, {inside: {stopBy: {kind: function_definition}, follows: {stopBy: end, matches: safe-rebind-p}}}]}
+  asgn-a-p: {kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, matches: lhs-a}}, {has: {field: right, matches: rhs-p}}]}}
+  alias-a-p: {all: [{any: [{matches: asgn-a-p}, {any: [{kind: if_statement}, {kind: match_statement}, {kind: try_statement}], has: {stopBy: {any: [{kind: function_definition}, {kind: class_definition}]}, matches: asgn-a-p}}]}, {not: {matches: p-rebound}}]}
+  alias-a-b: {kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, matches: lhs-a}}, {has: {field: right, matches: rhs-b}}]}}
+  alias-b-p: {all: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ib]}}, {has: {field: right, matches: rhs-p}}]}}, {not: {matches: p-rebound}}]}
+  alias-b-c: {kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ib]}}, {has: {field: right, matches: rhs-c}}]}}
+  alias-c-p: {all: [{kind: expression_statement, has: {kind: assignment, all: [{has: {field: left, all: [*ic]}}, {has: {field: right, matches: rhs-p}}]}}, {not: {matches: p-rebound}}]}
+  target-a: {any: [{kind: subscript, has: {field: value, matches: root-a}}, {kind: attribute, has: {field: object, matches: root-a}}]}
+  mut-m: {regex: "^(append|extend|insert|pop|remove|clear|reverse|sort|add|discard|update|popitem|setdefault|intersection_update|difference_update|symmetric_difference_update|appendleft|extendleft|popleft|rotate)$"}
+  mut-a:
+    any:
+      - {any: [{kind: assignment}, {kind: augmented_assignment}], has: {field: left, matches: target-a}}
+      - {kind: delete_statement, has: {matches: target-a}}
+      - {kind: call, all: [{has: {field: function, kind: identifier, regex: "^(setattr|delattr)$"}}, {has: {field: arguments, has: {nthChild: 1, matches: root-a}}}]}
+      - {kind: call, has: {field: function, kind: attribute, all: [{has: {field: object, matches: root-a}}, {has: {field: attribute, matches: mut-m}}]}}
+      - {kind: augmented_assignment, all: [{has: {field: left, all: [*ia]}}, {not: {inside: {kind: function_definition, stopBy: end, has: {field: parameters, has: {matches: immut-param-p}}}}}]}
+rule:
+  all:
+    - {matches: mut-a}
+    - {inside: {kind: function_definition, stopBy: end, has: {field: parameters, has: {matches: param-p}}}}
+    - {not: {inside: {stopBy: {kind: function_definition}, follows: {stopBy: {any: [{matches: assign-a}, {matches: alias-a-p}]}, all: [{matches: assign-a}, {not: {matches: alias-a-p}}, {not: {matches: alias-a-b}}]}}}}
+    - any:
+        - {inside: {stopBy: {kind: function_definition}, follows: {stopBy: {matches: assign-a}, matches: alias-a-p}}}
+        - {inside: {stopBy: {kind: function_definition}, follows: {stopBy: {matches: assign-a}, all: [{matches: alias-a-b}, {follows: {stopBy: {matches: assign-b}, matches: alias-b-p}}]}}}
+        - {inside: {stopBy: {kind: function_definition}, follows: {stopBy: {matches: assign-a}, all: [{matches: alias-a-b}, {follows: {stopBy: {matches: assign-b}, all: [{matches: alias-b-c}, {follows: {stopBy: {matches: assign-c}, matches: alias-c-p}}]}}]}}}
+        - {inside: {stopBy: {kind: function_definition}, kind: for_statement, all: [{has: {field: left, matches: lhs-a}}, {has: {field: right, matches: root-p}}, {not: {inside: {stopBy: {kind: function_definition}, follows: {stopBy: end, matches: safe-rebind-p}}}}]}}
+---
+id: too-many-public-methods
+language: python
+severity: warning
+message: "class has >3 public methods"
+utils:
+  pub: {any: [&pf {kind: function_definition, has: {field: name, regex: "^[A-Za-z]"}}, {kind: decorated_definition, has: *pf}]}
+rule: {kind: class_definition, has: {field: body, has: {matches: pub, follows: {stopBy: end, matches: pub, follows: {stopBy: end, matches: pub, follows: {stopBy: end, matches: pub}}}}}}
+---
+id: too-many-params
+language: python
+severity: warning
+message: "function has >4 parameters"
+utils:
+  p: {any: [{kind: identifier}, {kind: typed_parameter}, {kind: default_parameter}, {kind: typed_default_parameter}, {kind: list_splat_pattern}, {kind: dictionary_splat_pattern}]}
+  p5: {has: {field: parameters, has: &f5 {matches: p, follows: {stopBy: end, matches: p, follows: {stopBy: end, matches: p, follows: {stopBy: end, matches: p, follows: {stopBy: end, matches: p}}}}}}}
+  p6: {has: {field: parameters, has: {matches: p, follows: {stopBy: end, all: [*f5]}}}}
+  cls-new: {all: [{inside: {kind: block, inside: {kind: class_definition}}}, {not: {regex: "^async\\b"}}, {has: {field: name, regex: "^__new__$"}}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier}, {kind: typed_parameter, has: {kind: identifier}}, {kind: default_parameter}, {kind: typed_default_parameter}]}}}]}
+rule:
+  kind: function_definition
+  any:
+    - {all: [{matches: p5}, {not: {matches: cls-new}}]}
+    - {all: [{matches: p6}, {matches: cls-new}]}
+---
+id: trivial-wrapper
+language: python
+severity: warning
+message: "inline trivial wrapper $F -> $TARGET"
+utils:
+  ref-f: {kind: identifier, pattern: $F, not: {any: [{inside: {kind: function_definition, field: name}}, {inside: {kind: attribute, field: attribute}}, {inside: {kind: keyword_argument, field: name}}]}}
+  has-ref-f: {any: [{matches: ref-f}, {has: {stopBy: end, matches: ref-f}}]}
+  any-p: {any: [{kind: identifier}, {kind: typed_parameter}, {kind: default_parameter}, {kind: typed_default_parameter}, {kind: list_splat_pattern}, {kind: dictionary_splat_pattern}]}
+  has-2p: {has: &p2 {matches: any-p, follows: {stopBy: end, matches: any-p}}}
+  has-3p: {has: &p3 {matches: any-p, follows: {stopBy: end, all: [*p2]}}}
+  has-4p: {has: {matches: any-p, follows: {stopBy: end, all: [*p3]}}}
+  p-a: {any: [&pa {kind: identifier, pattern: $A}, {kind: typed_parameter, has: *pa}]}
+  p-b: {any: [&pb {kind: identifier, pattern: $B}, {kind: typed_parameter, has: *pb}]}
+  p-c: {any: [&pc {kind: identifier, pattern: $C}, {kind: typed_parameter, has: *pc}]}
+  p-star: {any: [&ps {kind: list_splat_pattern, has: *pa}, {kind: typed_parameter, has: *ps}]}
+  p-kw: {any: [&pk {kind: dictionary_splat_pattern, has: {kind: identifier, pattern: $K}}, {kind: typed_parameter, has: *pk}]}
+  arg-a: {any: [*pa, {kind: keyword_argument, has: {field: value, all: [*pa]}}]}
+  arg-b: {any: [*pb, {kind: keyword_argument, has: {field: value, all: [*pb]}}]}
+  arg-c: {any: [*pc, {kind: keyword_argument, has: {field: value, all: [*pc]}}]}
+  arg-star: {kind: list_splat, has: *pa}
+  arg-kw: {kind: dictionary_splat, has: {kind: identifier, pattern: $K}}
+  call-stmt: {any: [{kind: return_statement}, {kind: expression_statement}], has: {kind: call, has: {field: function, any: [{kind: identifier, pattern: $TARGET}, {kind: attribute, pattern: $TARGET}]}}}
+rule:
+  kind: function_definition
+  inside: {kind: module}
+  all:
+    - {has: {field: name, pattern: $F, not: {regex: "^(main|test_.*)$"}}}
+    - {has: {field: body, all: [{not: {has: {nthChild: 2}}}, {has: {matches: call-stmt}}]}}
+    - any:
+        - {all: [{has: {field: parameters, not: {has: {matches: any-p}}}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, not: {has: {nthChild: 1}}}}}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: p-a}}, {not: {matches: has-2p}}]}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, all: [{has: {matches: arg-a}}, {not: {has: {nthChild: 2}}}]}}}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: p-b, follows: {stopBy: end, matches: p-a}}}, {not: {matches: has-3p}}]}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, all: [{has: {matches: arg-b, follows: {stopBy: end, matches: arg-a}}}, {not: {has: {nthChild: 3}}}]}}}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: p-c, follows: {stopBy: end, matches: p-b, follows: {stopBy: end, matches: p-a}}}}, {not: {matches: has-4p}}]}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, all: [{has: {matches: arg-c, follows: {stopBy: end, matches: arg-b, follows: {stopBy: end, matches: arg-a}}}}, {not: {has: {nthChild: 4}}}]}}}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: p-kw, follows: {stopBy: end, matches: p-star}}}, {not: {matches: has-3p}}]}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, all: [{has: {matches: arg-kw, follows: {stopBy: end, matches: arg-star}}}, {not: {has: {nthChild: 3}}}]}}}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: p-star}}, {not: {matches: has-2p}}]}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, all: [{has: {matches: arg-star}}, {not: {has: {nthChild: 2}}}]}}}}}]}
+        - {all: [{has: {field: parameters, all: [{has: {matches: p-kw}}, {not: {matches: has-2p}}]}}, {has: {field: body, has: {matches: call-stmt, has: {kind: call, has: {field: arguments, all: [{has: {matches: arg-kw}}, {not: {has: {nthChild: 2}}}]}}}}}]}
+    - {inside: {kind: module, has: {stopBy: end, kind: call, all: [{has: {field: function, kind: identifier, pattern: $F}}, {not: {inside: {stopBy: end, kind: function_definition, has: {field: name, pattern: $F}}}}]}}}
+    - {not: {inside: {kind: module, has: {stopBy: end, matches: has-ref-f, follows: {stopBy: end, matches: has-ref-f}}}}}
+'
+'''
+
+[[tool.prek.repos.hooks]]
+id = "inline-nested-def"
+name = "inline eligible simple nested defs"
+language = "system"
+types = ["python"]
+stages = ["manual"]
+entry = '''
+uv run --frozen ast-grep scan --update-all --inline-rules '
+id: inline-nested-def
+language: python
+severity: hint
+message: "inline simple nested def"
+rule:
+  kind: function_definition
+  pattern: $FN
+  all:
+    - {inside: {kind: function_definition, stopBy: end}}
+    - {not: {inside: {kind: class_definition, stopBy: {kind: function_definition}}}}
+    - {not: {inside: {kind: decorated_definition}}}
+    - {not: {regex: "^async\\b"}}
+    - {not: {has: {stopBy: end, kind: comment}}}
+    - {regex: "^[^\\r\\n]+:\\r?\\n[ \\t]+[^\\r\\n]+$"}
+    - {not: {regex: "\\x3b"}}
+    - {has: {field: body, all: [{not: {has: {nthChild: 2}}}, {not: {has: {any: [{kind: if_statement}, {kind: for_statement}, {kind: while_statement}, {kind: with_statement}, {kind: try_statement}, {kind: match_statement}, {kind: function_definition}, {kind: class_definition}]}}}]}}
+transform:
+  INLINED: {replace: {source: $FN, replace: ":\\r?\\n[ \\t]+", by: ": "}}
+fix: $INLINED
+'
+'''
+
+[[tool.prek.repos.hooks]]
+id = "pre-push"
+name = "pre-push checks"
+language = "system"
+entry = "scripts/precommit.sh"
+pass_filenames = false
+always_run = true
+stages = ["pre-push"]

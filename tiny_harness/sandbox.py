@@ -14,14 +14,13 @@ from functools import cache
 from inspect import cleandoc
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
-from typing import IO, ClassVar, Self, overload
+from typing import IO, ClassVar, Final, Self, overload
 
 import pyseccomp
 
-__notice__ = "Modified for standalone packaging and Lean toolchain staging."
-
 
 class Sandbox:
+    NOTICE: Final[str] = "Modified for standalone packaging and Lean toolchain staging."
     _lean_cache: ClassVar[dict[tuple[Path, tuple[str, ...], Path], Path]] = {}
     _lean_dir: ClassVar[Path] = Path(__file__).resolve().parent
     _default_lean_toolchain: ClassVar[Path] = _lean_dir / "lean-toolchain"
