@@ -36,9 +36,6 @@ build-backend = "setuptools.build_meta"
 include = ["tiny_harness", "tiny_harness.*"]
 namespaces = true
 
-[tool.setuptools.package-data]
-tiny_harness = ["py.typed"]
-
 [tool.setuptools.data-files]
 "share/tiny-harness" = ["lean-toolchain"]
 "share/tiny-harness/scripts" = ["scripts/allocate-cpu.sh", "scripts/allocate-gpu.sh", "scripts/allocate-gpu-pool.sh", "scripts/precommit.sh", "scripts/setup-env.sh"]

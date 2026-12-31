@@ -52,7 +52,6 @@ class _ScriptedModel(Model, abstract=True):
 
 def test_package_resources_and_discovery() -> None:
     pkg = importlib.resources.files("tiny_harness")
-    assert pkg.joinpath("py.typed").is_file()
     for removed in ("lean-toolchain", "stage-lean.sh"):
         assert not pkg.joinpath(removed).is_file(), removed
     resources = Sandbox.resource_root()
