@@ -13,8 +13,6 @@ from typing import Any
 import click
 from PIL import Image
 
-from tiny_harness.utils.cli import run_cli
-
 
 class PdfOcr:
     _VISUAL_LABELS: frozenset[str] = frozenset({"image", "chart", "figure"})
@@ -220,7 +218,11 @@ def _cli(pdf: Path, output: Path | None, device: str) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    run_cli(_cli, argv)
+    try:
+        _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
+    except click.ClickException as err:
+        err.show()
+        sys.exit(err.exit_code)
 
 
 if __name__ == "__main__":

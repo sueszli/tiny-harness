@@ -1,22 +1,22 @@
 import json
 import random
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
 from itertools import zip_longest
 from pathlib import Path
+from typing import get_args
 
 import click
 
 from tests.conftest import require_compute_node
-from tests.e2e_cli import backend_choices
 from tiny_harness.llms.vllm import VLLM, Qwen9B
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
-from tiny_harness.utils.cli import run_cli
 
 
 class Validations:
@@ -127,14 +127,18 @@ class Validations:
 
 
 @click.command(name="e2e")
-@click.option("--backend", type=click.Choice(backend_choices()), default="cpu")
+@click.option("--backend", type=click.Choice(tuple(sorted(get_args(VLLM.Backend)))), default="cpu")
 @click.option("--compaction", is_flag=True, default=False)
 def _cli(backend: VLLM.Backend, compaction: bool) -> None:
     Validations(backend=backend, compaction=compaction)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    run_cli(_cli, argv)
+    try:
+        _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
+    except click.ClickException as err:
+        err.show()
+        sys.exit(err.exit_code)
 
 
 if __name__ == "__main__":

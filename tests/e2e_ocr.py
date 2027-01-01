@@ -15,7 +15,6 @@ from typing import Any
 import click
 from PIL import Image, ImageDraw, ImageFont
 
-from tiny_harness.utils.cli import run_cli
 from tiny_harness.utils.ocr import PdfOcr
 
 
@@ -161,7 +160,11 @@ def _cli(device: str, generator: str, keep_dir: Path | None, expect_device: str 
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    run_cli(_cli, argv)
+    try:
+        _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
+    except click.ClickException as err:
+        err.show()
+        sys.exit(err.exit_code)
 
 
 if __name__ == "__main__":
