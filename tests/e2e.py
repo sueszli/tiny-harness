@@ -7,8 +7,9 @@ from collections.abc import Sequence
 from itertools import zip_longest
 from pathlib import Path
 
+import click
+
 from tests.conftest import require_compute_node
-from tests.e2e_cli import parse_e2e_args
 from tiny_harness.llms.vllm import VLLM, Qwen9B
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
@@ -110,22 +111,27 @@ class Validations:
         assert any(name == "compile_lean" and str(arguments.get("source", "")).strip() == proof and output == json.dumps(["ok", ""]) for step in steps for (name, arguments), output in zip(step.reply.calls, step.outputs))
         print(f"PASS lean: {len(steps)} steps, {time.time() - start:.0f}s")
 
-    def __new__(cls, *, backend: VLLM.Backend = "cpu", compaction: bool = False) -> None:
+    def __new__(cls, *, compaction: bool = False) -> None:
         require_compute_node()
         if compaction:
-            with Qwen9B(backend=backend, max_model_len=32768, max_tokens=8192) as model:
+            with Qwen9B(max_model_len=32768, max_tokens=8192) as model:
                 Validations._compaction(model)
             return
-        with Qwen9B(backend=backend, enable_thinking=False, max_model_len=16384, max_tokens=4096) as model:
+        with Qwen9B(enable_thinking=False, max_model_len=16384, max_tokens=4096) as model:
             Validations._write_and_run(model)
             Validations._edit(model)
             Validations._two_agents(model)
             Validations._lean(model)
 
 
+@click.command(name="e2e")
+@click.option("--compaction", is_flag=True, default=False)
+def _cli(compaction: bool) -> None:
+    Validations(compaction=compaction)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    backend, compaction = parse_e2e_args(argv)
-    Validations(backend=backend, compaction=compaction)
+    _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
 
 
 if __name__ == "__main__":
