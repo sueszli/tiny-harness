@@ -146,11 +146,14 @@ def test_vllm_native_on_off_reasoning_effort(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
     monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: False)
     stub = _stub_engine(monkeypatch)
-    with VLLM(model="qwen9b", reasoning_effort="on") as on_model:
-        assert on_model.enable_thinking is True and on_model.reasoning_effort == "on"
+    with VLLM() as default_model:
+        assert default_model.repo == "RedHatAI/Qwen3.5-9B-quantized.w8a8" and default_model.revision == "4257ccf0e5c6f87246fd96ea2e4fb16817101558"
+        assert default_model.supports_images is True and default_model.enable_thinking is True and default_model.reasoning_effort == "on"
     with VLLM(model="qwen9b", reasoning_effort="off") as off_model:
         assert off_model.enable_thinking is False and off_model.reasoning_effort == "off"
-    assert stub.args[0].reasoning_parser == "qwen3" and not hasattr(stub.args[1], "reasoning_parser")
+    with VLLM(model="goedel8b", reasoning_effort="on") as goedel_model:
+        assert goedel_model.supports_images is False and goedel_model.max_prompt_tokens == 4096 and goedel_model.enable_thinking is True
+    assert stub.args[0].reasoning_parser == "qwen3" and not hasattr(stub.args[1], "reasoning_parser") and stub.args[2].reasoning_parser == "qwen3"
 
 
 def _assert_shutdown_on_error_and_atexit(monkeypatch: pytest.MonkeyPatch) -> None:

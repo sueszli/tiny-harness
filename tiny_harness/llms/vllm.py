@@ -26,8 +26,54 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from tiny_harness.llms.model import Model, Reply
 
 
+class _Checkpoint:
+    alias: ClassVar[str]
+    repo: ClassVar[str]
+    revision: ClassVar[str]
+    max_model_len: ClassVar[int]
+    max_tokens: ClassVar[int]
+    max_num_seqs: ClassVar[int | None] = None
+    max_images: ClassVar[int] = 0
+    gpu_memory_utilization: ClassVar[float] = 0.92
+    enforce_eager: ClassVar[bool] = False
+    strip_think: ClassVar[bool] = True
+
+
+class _Qwen9B(_Checkpoint):
+    alias = "qwen9b"
+    repo = "RedHatAI/Qwen3.5-9B-quantized.w8a8"
+    revision = "4257ccf0e5c6f87246fd96ea2e4fb16817101558"
+    max_model_len = 32768
+    max_tokens = 8192
+    max_num_seqs = 8
+    max_images = 4
+    gpu_memory_utilization = 0.85
+    enforce_eager = True
+
+
+class _Qwen27B(_Checkpoint):
+    alias = "qwen27b"
+    repo = "Qwen/Qwen3.8-27B"
+    revision = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+    max_model_len = 262144
+    max_tokens = 32768
+    max_images = 8
+
+
+class _Goedel8B(_Checkpoint):
+    alias = "goedel8b"
+    repo = "Goedel-LM/Goedel-Code-Prover-8B"
+    revision = "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef"
+    max_model_len = 8192
+    max_tokens = 4096
+    max_num_seqs = 1
+    gpu_memory_utilization = 0.88
+    enforce_eager = True
+    strip_think = False
+
+
 class VLLM(Model):
-    default_model: ClassVar[str] = "qwen9b"
+    default_model: ClassVar[str] = _Qwen9B.alias
     repo: str
     revision: str
     model: str
@@ -38,35 +84,16 @@ class VLLM(Model):
     _strip_think: bool | None = None
 
     @staticmethod
-    def _checkpoints() -> dict[str, dict[str, Any]]:
-        qwen9b: dict[str, Any] = {"repo": "RedHatAI/Qwen3.5-9B-quantized.w8a8", "revision": "4257ccf0e5c6f87246fd96ea2e4fb16817101558"}
-        qwen9b.update(max_model_len=32768, max_tokens=8192, max_num_seqs=8, max_images=4)
-        qwen9b.update(gpu_memory_utilization=0.85, enforce_eager=True, strip_think=True)
-
-        qwen27b: dict[str, Any] = {"repo": "Qwen/Qwen3.8-27B", "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0"}
-        qwen27b.update(max_model_len=262144, max_tokens=32768, max_num_seqs=None, max_images=8)
-        qwen27b.update(gpu_memory_utilization=0.92, enforce_eager=False, strip_think=True)
-
-        goedel8b: dict[str, Any] = {"repo": "Goedel-LM/Goedel-Code-Prover-8B", "revision": "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef"}
-        goedel8b.update(max_model_len=8192, max_tokens=4096, max_num_seqs=1, max_images=0)
-        goedel8b.update(gpu_memory_utilization=0.88, enforce_eager=True, strip_think=False)
-
-        return {"qwen9b": qwen9b, "qwen27b": qwen27b, "goedel8b": goedel8b}
-
-    @staticmethod
-    def _checkpoint(model: object) -> dict[str, Any]:
-        checkpoints = VLLM._checkpoints()
-        if model is None:
-            return checkpoints[VLLM.default_model]
-        assert isinstance(model, str), "vLLM model must be a non-empty string"
-        name = model.strip()
-        assert name, "vLLM model must be a non-empty string"
-        if name in checkpoints:
-            return checkpoints[name]
-        for cfg in checkpoints.values():
-            if cfg["repo"] == name:
-                return cfg
-        assert False, f"unknown vLLM model {model!r}; expected one of {', '.join(checkpoints)} or canonical repo ID"
+    def _checkpoint(model: object) -> type[_Checkpoint]:
+        checkpoints: tuple[type[_Checkpoint], ...] = (_Qwen9B, _Qwen27B, _Goedel8B)
+        name = VLLM.default_model if model is None else model
+        assert isinstance(name, str), "vLLM model must be a non-empty string"
+        selected = name.strip()
+        assert selected, "vLLM model must be a non-empty string"
+        for checkpoint in checkpoints:
+            if selected in (checkpoint.alias, checkpoint.repo):
+                return checkpoint
+        assert False, f"unknown vLLM model {model!r}; expected one of {', '.join(c.alias for c in checkpoints)} or canonical repo ID"
 
     @staticmethod
     def _resolve_thinking(reasoning_effort: object, enable_thinking: object) -> tuple[bool, Literal["on", "off"]]:
@@ -258,9 +285,9 @@ class VLLM(Model):
         return self._parse_reply(out, len(prompt), (tools, response_grammar, bool(images)))
 
     @staticmethod
-    def _resolve_config(cfg: dict[str, Any], limits: tuple[int | None, int | None, int | None]) -> tuple[bool, int, int, int | None, int]:
+    def _resolve_config(cfg: type[_Checkpoint], limits: tuple[int | None, int | None, int | None]) -> tuple[bool, int, int, int | None, int]:
         cpu = current_platform.is_cpu()
-        tokens, context, sequences = (2048, 8192, 1) if cpu else (cfg["max_tokens"], cfg["max_model_len"], cfg.get("max_num_seqs"))
+        tokens, context, sequences = (2048, 8192, 1) if cpu else (cfg.max_tokens, cfg.max_model_len, cfg.max_num_seqs)
         raw = "1" if cpu else os.environ.get("TINY_HARNESS_GPU_POOL", "1")
         assert raw.isascii() and raw.isdigit() and raw[0] != "0", f"invalid TINY_HARNESS_GPU_POOL: {raw!r}"
         dp_size = int(raw)
@@ -275,9 +302,9 @@ class VLLM(Model):
         return cpu, token_budget, resolved_len, resolved_seqs, dp_size
 
     @staticmethod
-    def _engine_options(cpu: bool, thinking: bool, cfg: dict[str, Any]) -> dict[str, Any]:
-        mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": cfg["max_images"], "video": 0}} if cfg["max_images"] > 0 and not cpu else {}
-        return ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": cfg["gpu_memory_utilization"], **mm_opts}) | ({"reasoning_parser": "qwen3"} if thinking else {})
+    def _engine_options(cpu: bool, thinking: bool, cfg: type[_Checkpoint]) -> dict[str, Any]:
+        mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": cfg.max_images, "video": 0}} if cfg.max_images > 0 and not cpu else {}
+        return ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": cfg.gpu_memory_utilization, **mm_opts}) | ({"reasoning_parser": "qwen3"} if thinking else {})
 
     @override
     def __exit__(self, *_: object) -> None:
@@ -293,9 +320,9 @@ class VLLM(Model):
         cpu, token_budget, resolved_len, resolved_seqs, dp_size = VLLM._resolve_config(cfg, (max_tokens, max_model_len, max_num_seqs))
         os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-        self.repo, self.revision, self.model = cfg["repo"], cfg["revision"], cfg["repo"]
+        self.repo, self.revision, self.model = cfg.repo, cfg.revision, cfg.repo
         self.reasoning_effort, self.enable_thinking = effort, thinking
-        self.supports_images, self._max_images, self._strip_think = cfg["max_images"] > 0 and not cpu, cfg["max_images"], cfg["strip_think"]
+        self.supports_images, self._max_images, self._strip_think = cfg.max_images > 0 and not cpu, cfg.max_images, cfg.strip_think
         self.token_budget, self.max_prompt_tokens = token_budget, resolved_len - token_budget
         self._close_lock = threading.Lock()
         with ExitStack() as stack:
@@ -303,7 +330,7 @@ class VLLM(Model):
             stack.callback(portal.call, portal.stop, True)
             self.portal, self.thread, self.loop = portal, portal.call(threading.current_thread), portal.call(asyncio.get_running_loop)
             stack.callback(self._close_portal, stack.pop_all())
-            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or cfg["enforce_eager"], disable_log_stats=True, **VLLM._engine_options(cpu, thinking, cfg)))
+            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or cfg.enforce_eager, disable_log_stats=True, **VLLM._engine_options(cpu, thinking, cfg)))
             stack.callback(self._stop_engine)
             atexit.register(self.__exit__)
             stack.callback(atexit.unregister, self.__exit__)
