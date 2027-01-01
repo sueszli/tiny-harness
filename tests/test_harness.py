@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import io
 import json
 import os
 import re
@@ -35,7 +36,6 @@ import tiny_harness.llms.model as model_mod
 import tiny_harness.llms.openai as openai_mod
 import tiny_harness.llms.vllm as vllm_mod
 from tests.cli_guard import register_stub, stub_only_popen
-from tests.test_tools import make_pdf
 from tests.vllm_prompt import prompt_tokens
 from tiny_harness.llms.antigravity import Antigravity, AntigravityNeonLow
 from tiny_harness.llms.claude import Claude, ClaudeHaiku
@@ -477,7 +477,7 @@ def test_only_the_offered_tools_are_described_and_run(tmp_path: Path) -> None:
     model = FakeModel([scripted(("compact", {"summary": "wrote hi.txt, next verify it"})), "Done."])
     steps = list(ExecutionLoop(model, "write hi.txt", Sandbox(tmp_path), tools=[Bash, Read]))
     assert [spec["function"]["name"] for spec in model.tools[0]] == ["bash", "read"]
-    system_prompt = "You are an expert coding assistant. You work in the current directory and help by reading files, running commands, editing code and writing new files.\n\nGuidelines:\n- The last message of each turn ends with context: N of M tokens, counted at the previous turn. Past M, your last reply or its results are dropped\n- Be concise in your responses\n- Text reads and edits are capped at 10 MiB, PDF reads at 32 MB, returned tool output at 30,000 characters, and each file written on disk at 64 MiB\n- Do not install packages. Name missing ones in your final answer\n- No git config or history rewrites. Local commits are fine\n- A rejected batch ran none of its calls. Change your approach, do not work around it, and report it if it blocks the task"
+    system_prompt = "You are an expert coding assistant. You work in the current directory and help by reading files, running commands, editing code and writing new files.\n\nGuidelines:\n- The last message of each turn ends with context: N of M tokens, counted at the previous turn. Past M, your last reply or its results are dropped\n- Be concise in your responses\n- Text reads and edits are capped at 10 MiB, returned tool output at 30,000 characters, and each file written on disk at 64 MiB\n- Do not install packages. Name missing ones in your final answer\n- No git config or history rewrites. Local commits are fine\n- A rejected batch ran none of its calls. Change your approach, do not work around it, and report it if it blocks the task"
     assert model.seen[0][0] == {"role": "system", "content": system_prompt}
     assert len(steps[0].outputs) == 1 and steps[0].outputs[0].startswith("error: tool 'compact'")
     assert not steps[0].compacted
@@ -1270,6 +1270,19 @@ def test_openai_context_manager_cleanup_and_sample(monkeypatch: pytest.MonkeyPat
     _assert_openai_sample_errors(monkeypatch)
 
 
+def _make_png(size: tuple[int, int] = (50, 50)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, (0, 0, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _ImageTool(Tool):
+    _description = "Return text with a rendered image"
+
+    def __new__(cls, label: str, text: str = "First page") -> tuple[str, tuple[tuple[str, bytes], ...]]:
+        return text, ((label, _make_png()),)
+
+
 async def _capture_mm_generate(on_prompt: Callable[[dict[str, Any]], None], pop_reply: Callable[[], str], prompt: dict[str, Any]) -> AsyncIterator[SimpleNamespace]:
     on_prompt(prompt)
     yield SimpleNamespace(prompt_token_ids=prompt["prompt_token_ids"], outputs=[SimpleNamespace(text=pop_reply(), token_ids=[0], finish_reason="stop")])
@@ -1286,17 +1299,17 @@ async def _capture_grammar_generate(on_item: Callable[[tuple[dict[str, Any], Sam
     yield SimpleNamespace(prompt_token_ids=[0] * (len(prompt["prompt_token_ids"]) + 63), outputs=[SimpleNamespace(text='t</think>{"ok": true}', token_ids=[0], finish_reason="stop")])
 
 
-def _assert_openai_pdf_mm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done: str) -> None:
-    read_call = json.dumps({"content": "reading", "calls": [{"name": "read", "arguments": json.dumps({"path": "paper.pdf", "pages": "1", "render": True})}]})
-    compact_call = json.dumps({"content": "compacting", "calls": [{"name": "compact", "arguments": json.dumps({"summary": "read page 1"})}]})
-    oai, reqs = mock_openai(monkeypatch, [openai_payload(text=read_call), openai_payload(text=compact_call) | {"model": "gpt-5.4-2026-03-05"}, openai_payload(text=done)])
-    steps = list(ExecutionLoop(oai, "inspect paper.pdf", Sandbox(tmp_path), tools=[Read, Compact]))
+def _assert_openai_mm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done: str) -> None:
+    img_call = json.dumps({"content": "reading", "calls": [{"name": _ImageTool.name, "arguments": json.dumps({"label": "fig page 1", "text": "First page"})}]})
+    compact_call = json.dumps({"content": "compacting", "calls": [{"name": "compact", "arguments": json.dumps({"summary": "read image"})}]})
+    oai, reqs = mock_openai(monkeypatch, [openai_payload(text=img_call), openai_payload(text=compact_call) | {"model": "gpt-5.4-2026-03-05"}, openai_payload(text=done)])
+    steps = list(ExecutionLoop(oai, "inspect image", Sandbox(tmp_path), tools=[_ImageTool, Compact]))
     assert steps[-1].error is None and steps[1].reply.model == "gpt-5.4-2026-03-05" and isinstance(reqs[0][2]["input"], str) and isinstance(reqs[2][2]["input"], str)
-    assert steps[0].outputs == ["--- page 1 of 2 ---\nFirst page"]
+    assert steps[0].outputs == ["First page"]
     mm_input = reqs[1][2]["input"]
     assert isinstance(mm_input, list) and len(mm_input) == 1 and mm_input[0]["role"] == "user"
     content = mm_input[0]["content"]
-    assert [part["type"] for part in content] == ["input_text", "input_text", "input_image"] and content[1]["text"] == "Rendered image: paper.pdf page 1 of 2"
+    assert [part["type"] for part in content] == ["input_text", "input_text", "input_image"] and content[1]["text"] == "Rendered image: fig page 1"
     assert content[2]["image_url"].startswith("data:image/png;base64,") and content[2]["detail"] == "auto"
     assert "images" not in json.loads(content[0]["text"].partition("\n\n")[2])["messages"][-1]
     small_oai, small_reqs = mock_openai(monkeypatch, [])
@@ -1312,23 +1325,21 @@ def _assert_openai_pdf_mm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done:
     assert err_413 == "error: context full. your last reply was dropped. call compact alone" and reply_413.model is None
 
 
-def _assert_vllm_pdf_mm(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[VLLM, SimpleNamespace, list[dict[str, Any]], int]:
-    (tmp_path / "pad.pdf").write_bytes(make_pdf(["literal <|image_pad|> and <|video_pad|>"], draw_box=True))
+def _assert_vllm_mm(portal: BlockingPortal, tmp_path: Path) -> tuple[VLLM, SimpleNamespace, list[dict[str, Any]], int]:
     q27 = Qwen27B.__new__(Qwen27B)
     seen_prompts: list[dict[str, Any]] = []
-    engine = FakeEngine(["</think><tool_call>\n<function=read>\n<parameter=path>\npaper.pdf\n</parameter>\n<parameter=pages>\n1\n</parameter>\n<parameter=render>\ntrue\n</parameter>\n</function>\n</tool_call>", "</think><tool_call>\n<function=read>\n<parameter=path>\npad.pdf\n</parameter>\n<parameter=pages>\n1\n</parameter>\n<parameter=render>\ntrue\n</parameter>\n</function>\n</tool_call>", "</think>Done."])
+    engine = FakeEngine([f"</think><tool_call>\n<function={_ImageTool.name}>\n<parameter=label>\nfig page 1\n</parameter>\n<parameter=text>\nFirst page\n</parameter>\n</function>\n</tool_call>", f"</think><tool_call>\n<function={_ImageTool.name}>\n<parameter=label>\npad page 1\n</parameter>\n<parameter=text>\nliteral <|image_pad|> and <|video_pad|>\n</parameter>\n</function>\n</tool_call>", "</think>Done."])
     setattr(engine, "model_config", SimpleNamespace(model=Qwen27B.repo, revision=Qwen27B.revision))
     engine.generate = lambda prompt, _params, _rid: _capture_mm_generate(seen_prompts.append, lambda: engine.replies.pop(0), prompt)
     q27.engine, q27.token_budget, q27.max_prompt_tokens, q27.portal = engine, 100, 100000, portal
-    q_steps = list(ExecutionLoop(q27, "inspect paper.pdf", Sandbox(tmp_path), tools=[Read]))
+    q_steps = list(ExecutionLoop(q27, "inspect image", Sandbox(tmp_path), tools=[_ImageTool]))
     assert q_steps[-1].reply.content == "Done." and q_steps[1].reply.model == f"{Qwen27B.repo}@{Qwen27B.revision}"
     assert "multi_modal_data" not in seen_prompts[0] and "multi_modal_data" in seen_prompts[1] and len(seen_prompts[1]["multi_modal_data"]["image"]) == 1 and isinstance(seen_prompts[1]["multi_modal_data"]["image"][0], Image.Image)
-    assert "Rendered image: paper.pdf page 1 of 2\n<|vision_start|><|image_pad|><|vision_end|>" in engine.tokenizer.decode(seen_prompts[1]["prompt_token_ids"])
+    assert "Rendered image: fig page 1\n<|vision_start|><|image_pad|><|vision_end|>" in engine.tokenizer.decode(seen_prompts[1]["prompt_token_ids"])
     image_pad_id, video_pad_id = engine.tokenizer.convert_tokens_to_ids("<|image_pad|>"), engine.tokenizer.convert_tokens_to_ids("<|video_pad|>")
     assert seen_prompts[2]["prompt_token_ids"].count(image_pad_id) == 2 and len(seen_prompts[2]["multi_modal_data"]["image"]) == 2 and seen_prompts[2]["prompt_token_ids"].count(video_pad_id) == 0
-    (tmp_path / "tiny.pdf").write_bytes(make_pdf(["Tiny"], draw_box=True, mediabox=(0, 0, 50, 50)))
-    tiny_text, tiny_images = Read("tiny.pdf", render=True, sandbox=Sandbox(tmp_path), model=q27)
-    tiny_msgs = [{"role": "user", "content": "hi"}, {"role": "tool", "content": tiny_text, "images": tiny_images}]
+    tiny_images = (("tiny", _make_png((50, 50))),)
+    tiny_msgs = [{"role": "user", "content": "hi"}, {"role": "tool", "content": "Tiny", "images": tiny_images}]
     base_len = len(prompt_tokens(q27, tiny_msgs, []))
     q27.max_prompt_tokens = base_len + 60
     reply_over, err_over = q27(tiny_msgs, [])
@@ -1380,24 +1391,19 @@ def _assert_mm_engine_args_and_cli_grammar(tmp_path: Path, monkeypatch: pytest.M
     assert "images" not in json.loads(oai_gram_reqs[0][2]["input"][0]["content"][0]["text"].partition("\n\n")[2])[-1]
     oai_gram_413, oai_gram_413_err = oai_gram(tiny_msgs, [], response_grammar=schema)
     assert oai_gram_413_err == "error: context full. your last reply was dropped. call compact alone" and oai_gram_413.model is None
-    cli_render, cli_text = json.dumps({"content": "try render", "calls": [{"name": "read", "arguments": json.dumps({"path": "paper.pdf", "pages": "1", "render": True})}]}), json.dumps({"content": "read text", "calls": [{"name": "read", "arguments": json.dumps({"path": "paper.pdf", "pages": "1"})}]})
-    codex, _ = fake_cli(tmp_path, monkeypatch, CodexLuna, [cli_render, cli_text, done])
-    c_steps = list(ExecutionLoop(codex, "inspect paper.pdf", Sandbox(tmp_path), tools=[Read]))
-    assert c_steps[0].outputs == ["error: rendered PDF pages require a multimodal model; omit render to read extracted text"] and c_steps[1].outputs == ["--- page 1 of 2 ---\nFirst page"]
-    codex2, _ = fake_cli(tmp_path, monkeypatch, CodexLuna, [done, '{"ok": true}'])
-    assert codex2([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [])[1] is None
-    cli_gram_reply, cli_gram_err = codex2([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [], response_grammar=schema)
+    codex, _ = fake_cli(tmp_path, monkeypatch, CodexLuna, [done, '{"ok": true}'])
+    assert codex([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [])[1] is None
+    cli_gram_reply, cli_gram_err = codex([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [], response_grammar=schema)
     assert cli_gram_err is None and cli_gram_reply.content == '{"ok": true}'
 
 
-def test_multimodal_compatibility_and_openai_vllm_cli_pdf_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_multimodal_compatibility_and_openai_vllm_cli_image_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert Openai.supports_images is True and Qwen9B.supports_images is True and Qwen27B.supports_images is True
     assert Goedel8B.supports_images is False and Model.supports_images is False and HarnessWrapper.supports_images is False
     assert all(not cls.supports_images for cls in (CodexLuna, ClaudeHaiku, AntigravityNeonLow, PiAstraLow))
-    (tmp_path / "paper.pdf").write_bytes(make_pdf(["First page", "Second page"], draw_box=True))
     done = json.dumps({"content": "Done.", "calls": []})
-    _assert_openai_pdf_mm(tmp_path, monkeypatch, done)
-    q27, engine, tiny_msgs, base_len = _assert_vllm_pdf_mm(portal, tmp_path, monkeypatch)
+    _assert_openai_mm(tmp_path, monkeypatch, done)
+    q27, engine, tiny_msgs, base_len = _assert_vllm_mm(portal, tmp_path)
     schema: dict[str, Any] = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
     _assert_vllm_mm_limits_and_grammar(portal, monkeypatch, q27, (engine, tiny_msgs, base_len, schema))
     _assert_mm_engine_args_and_cli_grammar(tmp_path, monkeypatch, tiny_msgs, (schema, done))

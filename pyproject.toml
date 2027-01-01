@@ -16,7 +16,6 @@ dependencies = [
     "markdown-it-py>=4.3.0",
     "more-itertools>=11.2.1",
     "openai>=3.55.1",
-    "pdftext>=0.7.1",
     "pillow>=13.0.0",
     "pydantic>=2.14.3",
     "pydantic-core>=2.50.4",
@@ -26,7 +25,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["ast-grep-cli==0.51.4", "pikepdf==10.18.5", "prek==0.6.2", "pytest==9.2.0", "pytest-mock==3.17.0", "pytest-xdist==3.9.0", "reportlab==5.1.3", "ruff==0.17.3", "vulture==2.16", "pyrefly==1.4.0", "pyright==1.1.414", "types-boltons==26.2.0.20261221", "types-jsonschema==4.26.0.20261006", "with-tempfile==0.1.1"]
+dev = ["ast-grep-cli==0.51.4", "prek==0.6.2", "pytest==9.2.0", "pytest-mock==3.17.0", "pytest-xdist==3.9.0", "ruff==0.17.3", "vulture==2.16", "pyrefly==1.4.0", "pyright==1.1.414", "types-boltons==26.2.0.20261221", "types-jsonschema==4.26.0.20261006", "with-tempfile==0.1.1"]
 
 [build-system]
 requires = ["setuptools>=80.10.2"]
@@ -147,21 +146,21 @@ uv run --frozen ast-grep scan --report-style short --inline-rules '
 id: missing-new
 language: python
 severity: error
-ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py"]
 message: "class must define __new__"
 rule: {kind: class_definition, not: {has: {field: body, has: {kind: function_definition, all: [{has: {field: name, regex: "^__new__$"}}, {not: {regex: "^async\\b"}}]}}}}
 ---
 id: missing-new-stateful
 language: python
 severity: error
-files: ["tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+files: ["tiny_harness/sandbox.py"]
 message: "class must define __new__"
-rule: {kind: class_definition, all: [{not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^(Sandbox|_PdfReader)$"}}]}}, {not: {has: {field: body, has: {kind: function_definition, all: [{has: {field: name, regex: "^__new__$"}}, {not: {regex: "^async\\b"}}]}}}}]}
+rule: {kind: class_definition, all: [{not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^Sandbox$"}}]}}, {not: {has: {field: body, has: {kind: function_definition, all: [{has: {field: name, regex: "^__new__$"}}, {not: {regex: "^async\\b"}}]}}}}]}
 ---
 id: non-static-method
 language: python
 severity: error
-ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py"]
 message: "use def __new__, def __init_subclass__ or @staticmethod"
 utils:
   cls-body: {kind: block, inside: {kind: class_definition, not: {inside: {kind: function_definition, stopBy: end}}}}
@@ -173,10 +172,10 @@ rule:
 id: non-static-method-stateful
 language: python
 severity: error
-files: ["tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+files: ["tiny_harness/sandbox.py"]
 message: "use def __new__, def __init_subclass__ or @staticmethod"
 utils:
-  cls-body: {kind: block, inside: {kind: class_definition, all: [{not: {inside: {kind: function_definition, stopBy: end}}}, {not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^(Sandbox|_PdfReader)$"}}]}}]}}
+  cls-body: {kind: block, inside: {kind: class_definition, all: [{not: {inside: {kind: function_definition, stopBy: end}}}, {not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^Sandbox$"}}]}}]}}
 rule:
   any:
     - {kind: function_definition, inside: {matches: cls-body}, any: [{regex: "^async\\b"}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}]}
@@ -390,7 +389,7 @@ rule:
 id: no-receiver-mutation
 language: python
 severity: error
-ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+ignores: ["tiny_harness/llms/**", "tiny_harness/sandbox.py"]
 message: "do not mutate input $P"
 utils:
   meth: {any: [{inside: &cb {kind: block, inside: {kind: class_definition}}}, {inside: {kind: decorated_definition, all: [{inside: *cb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
@@ -403,11 +402,11 @@ rule: {kind: assignment, all: [{any: [{has: {field: left, kind: attribute, has: 
 id: no-receiver-mutation-stateful
 language: python
 severity: error
-files: ["tiny_harness/sandbox.py", "tiny_harness/tools/read.py"]
+files: ["tiny_harness/sandbox.py"]
 message: "do not mutate input $P"
 utils:
   meth: {any: [{inside: &cb {kind: block, inside: {kind: class_definition}}}, {inside: {kind: decorated_definition, all: [{inside: *cb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
-  self-meth: {any: [{inside: &scb {kind: block, inside: {kind: class_definition, not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^(Sandbox|_PdfReader)$"}}]}}}}, {inside: {kind: decorated_definition, all: [{inside: *scb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
+  self-meth: {any: [{inside: &scb {kind: block, inside: {kind: class_definition, not: {all: [{inside: {kind: module}}, {has: {field: name, regex: "^Sandbox$"}}]}}}}, {inside: {kind: decorated_definition, all: [{inside: *scb}, {not: {has: {kind: decorator, regex: "^@staticmethod(\\b|\\()"}}}]}}]}
   self-fn: {kind: function_definition, all: [{matches: self-meth}, {not: {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}}, {not: {has: {field: name, regex: "^(__new__|__init_subclass__)$"}}}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &sr "^self$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *sr}}]}}}]}
   cls-fn: {kind: function_definition, all: [{matches: meth}, {any: [{has: {field: name, regex: "^__new__$"}}, {inside: {kind: decorated_definition, has: {kind: decorator, regex: "^@classmethod(\\b|\\()"}}}]}, {has: {field: parameters, has: {nthChild: 1, any: [{kind: identifier, regex: &cr "^cls$"}, {kind: typed_parameter, has: {nthChild: 1, kind: identifier, regex: *cr}}]}}}]}
   root-p: {any: [&ip {kind: identifier, pattern: $P}, {kind: attribute, has: {field: object, matches: root-p}}, {kind: subscript, all: [{has: {field: value, matches: root-p}}, {not: {has: {field: subscript, kind: slice}}}]}]}

@@ -16,9 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.test_tools import VisionModel, make_pdf
 from tiny_harness.sandbox import Sandbox
-from tiny_harness.tools.read import Read
 from tiny_harness.tools.tool import discover_tools
 
 
@@ -286,9 +284,9 @@ def test_read_bytes_host_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(resource, "getrlimit", lambda key: (0, 8 << 20) if key == resource.RLIMIT_FSIZE else getrlimit(key))
     (tmp_path / "small.txt").write_text("hi")
     assert sandbox("small.txt") == "hi"
-    (tmp_path / "large.pdf").write_bytes(b"x" * (9 << 20))
+    (tmp_path / "large.bin").write_bytes(b"x" * (9 << 20))
     with pytest.raises(AssertionError, match="file size limit"):
-        sandbox("large.pdf", max_bytes=32_000_000)
+        sandbox("large.bin", max_bytes=32_000_000)
 
 
 def test_read_bytes_is_exact_and_capped(tmp_path: Path) -> None:
@@ -609,19 +607,6 @@ def test_workspace_cannot_overlay_system_mounts(tmp_path: Path) -> None:
             Sandbox(tmp_path, readonly=(Path(path),))
     with TemporaryDirectory(dir="/tmp") as directory:
         assert Sandbox(Path(directory)).cwd == Path(directory).resolve()
-
-
-def test_pdf_read_cannot_access_host_canary(tmp_path: Path, host_canary: Path) -> None:
-    secret = uuid4().hex
-    canary_pdf = host_canary.with_suffix(".pdf")
-    canary_pdf.write_bytes(make_pdf([secret]))
-    (tmp_path / "file-link.pdf").symlink_to(canary_pdf)
-    (tmp_path / "dir-link").symlink_to(canary_pdf.parent, target_is_directory=True)
-    for path in (str(canary_pdf), f"../{canary_pdf.parent.name}/{canary_pdf.name}", "file-link.pdf", f"dir-link/{canary_pdf.name}"):
-        for render in (False, True):
-            with pytest.raises(AssertionError) as error:
-                Read(path, render=render, sandbox=Sandbox(tmp_path), model=VisionModel())
-            assert secret not in str(error.value)
 
 
 def _setup_locked_tree(work: Path, outside: Path, outside_file: Path) -> Path:
