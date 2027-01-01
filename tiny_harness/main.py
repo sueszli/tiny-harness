@@ -171,7 +171,7 @@ class ExecutionLoop:
         yield _Step(Reply(), [], f"stopped after {max_steps} steps")
 
 
-def _model_option() -> Callable[[Any], Any]:
+def _model_choice() -> Callable[[Any], Any]:
     models = Model.discover_models()
     resolve: Callable[[click.Context, click.Parameter, str], type[Model]] = lambda _ctx, _param, value: models[value]
     return click.option("--model", type=click.Choice(tuple(models)), default=Qwen9B.name, show_default=True, callback=resolve)
@@ -179,7 +179,7 @@ def _model_option() -> Callable[[Any], Any]:
 
 @click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
 @click.argument("task", type=str)
-@_model_option()
+@_model_choice()
 @click.option("--system-prompt", type=str, default=None)
 def main(task: str, model: type[Model], system_prompt: str | None) -> None:
     chosen = model()
