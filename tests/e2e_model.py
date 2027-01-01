@@ -2,13 +2,15 @@ import json
 import time
 from collections.abc import Sequence
 
+import click
 from vllm.renderers.params import ChatParams
 
 from tests.conftest import require_compute_node
-from tests.e2e_cli import parse_backend
+from tests.e2e_cli import backend_choices
 from tests.vllm_prompt import prompt_tokens
 from tiny_harness.llms.vllm import VLLM, Goedel8B, Qwen9B
 from tiny_harness.tools.tool import discover_tools
+from tiny_harness.utils.cli import run_cli
 
 
 class ModelValidation:
@@ -49,8 +51,14 @@ class ModelValidation:
         ModelValidation._model_switch(backend)
 
 
+@click.command(name="e2e")
+@click.option("--backend", type=click.Choice(backend_choices()), default="cpu")
+def _cli(backend: VLLM.Backend) -> None:
+    ModelValidation(backend=backend)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    ModelValidation(backend=parse_backend(argv))
+    run_cli(_cli, argv)
 
 
 if __name__ == "__main__":

@@ -7,13 +7,16 @@ from collections.abc import Sequence
 from itertools import zip_longest
 from pathlib import Path
 
+import click
+
 from tests.conftest import require_compute_node
-from tests.e2e_cli import parse_e2e_args
+from tests.e2e_cli import backend_choices
 from tiny_harness.llms.vllm import VLLM, Qwen9B
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
+from tiny_harness.utils.cli import run_cli
 
 
 class Validations:
@@ -123,9 +126,15 @@ class Validations:
             Validations._lean(model)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    backend, compaction = parse_e2e_args(argv)
+@click.command(name="e2e")
+@click.option("--backend", type=click.Choice(backend_choices()), default="cpu")
+@click.option("--compaction", is_flag=True, default=False)
+def _cli(backend: VLLM.Backend, compaction: bool) -> None:
     Validations(backend=backend, compaction=compaction)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    run_cli(_cli, argv)
 
 
 if __name__ == "__main__":

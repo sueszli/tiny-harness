@@ -1,8 +1,7 @@
 import inspect
 import json
-import sys
 from collections.abc import Callable, Collection, Iterator
-from functools import partial
+from functools import cache, partial
 from typing import Any, Literal, Self, get_args
 
 import click
@@ -16,6 +15,7 @@ from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
 from tiny_harness.tools.tool import Tool, discover_tools
+from tiny_harness.utils.cli import run_cli
 
 
 class _Step:
@@ -172,8 +172,18 @@ class ExecutionLoop:
         yield _Step(Reply(), [], f"stopped after {max_steps} steps")
 
 
-def _run_cli(spec: Any, task: str, model: str, system_prompt: str | None, backend: Literal["gpu", "cpu"] | None) -> None:
-    model_cls: type[Model] = spec.instance_from_str([model])
+@cache
+def _model_spec() -> Any:
+    return get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1]
+
+
+@click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
+@click.argument("task", type=str)
+@click.option("--model", type=click.Choice(_model_spec().choices), default=Qwen9B.name, show_default=True)
+@click.option("--system-prompt", type=str, default=None)
+@click.option("--backend", type=click.Choice(["gpu", "cpu"]), default=None)
+def _cli(task: str, model: str, system_prompt: str | None, backend: Literal["gpu", "cpu"] | None) -> None:
+    model_cls: type[Model] = _model_spec().instance_from_str([model])
     if backend is None:
         chosen = model_cls()
     else:
@@ -187,16 +197,7 @@ def _run_cli(spec: Any, task: str, model: str, system_prompt: str | None, backen
 
 
 def main() -> None:
-    spec = get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1]
-    cmd = click.Command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]}, params=[click.Argument(["task"], type=str), click.Option(["--model"], type=click.Choice(spec.choices), default=Qwen9B.name, show_default=True), click.Option(["--system-prompt"], type=str, default=None), click.Option(["--backend"], type=click.Choice(["gpu", "cpu"]), default=None)], callback=partial(_run_cli, spec))
-    try:
-        cmd.main(prog_name="python -m tiny_harness.main", standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
-    except click.exceptions.Exit as err:
-        if err.exit_code:
-            sys.exit(err.exit_code)
+    run_cli(_cli)
 
 
 if __name__ == "__main__":

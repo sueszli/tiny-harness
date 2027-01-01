@@ -13,13 +13,15 @@ from typing import Any
 import click
 from PIL import Image
 
+from tiny_harness.utils.cli import run_cli
+
 
 class PdfOcr:
     _VISUAL_LABELS: frozenset[str] = frozenset({"image", "chart", "figure"})
     _FORMULA_LABELS: frozenset[str] = frozenset({"display_formula", "formula"})
     _TITLE_PREFIXES: tuple[tuple[str, str], ...] = (("doc_title", "# "), ("paragraph_title", "## "))
     _GPU_PATTERN: re.Pattern[str] = re.compile(r"^gpu(?::(\d+))?$")
-    _INSTALL_HINT: str = "install isolated OCR dependencies per README (paddleocr[doc-parser]==3.8.0, paddlepaddle/paddlepaddle-gpu==3.2.1, pypdfium2)"
+    _INSTALL_HINT: str = "install isolated OCR dependencies (see 'python -m tiny_harness.utils.ocr --help')"
 
     @staticmethod
     def _import_optional(name: str) -> Any:
@@ -192,7 +194,25 @@ class PdfOcr:
         return out_path
 
 
-def _run_cli(pdf: Path, output: Path | None, device: str) -> None:
+@click.command(
+    name="python -m tiny_harness.utils.ocr",
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help="""Convert a local PDF to a single UTF-8 Markdown file with inline PNG crops.
+
+First run downloads PaddleOCR models (or set PADDLEOCR_LAYOUT_MODEL_DIR and PADDLEOCR_VL_MODEL_DIR).
+
+\b
+CPU:
+  uv run --no-project --python 3.12 --with 'paddleocr[doc-parser]==3.8.0' --with pillow --with pypdfium2 --with click --with paddlepaddle==3.2.1 python -m tiny_harness.utils.ocr input.pdf
+
+\b
+GPU (CUDA 12.6 Linux):
+  uv run --no-project --python 3.12 --with 'paddleocr[doc-parser]==3.8.0' --with pillow --with pypdfium2 --with click --with "paddlepaddle-gpu @ https://paddle-whl.cdn.bcebos.com/stable/cu126/paddlepaddle-gpu/paddlepaddle_gpu-3.2.1-cp312-cp312-linux_x86_64.whl" python -m tiny_harness.utils.ocr input.pdf""",
+)
+@click.argument("pdf", type=click.Path(path_type=Path))
+@click.option("-o", "--output", type=click.Path(path_type=Path), default=None, help="Output Markdown path (default: <pdf>.md).")
+@click.option("-d", "--device", type=str, default="auto", show_default=True, help="Inference device: auto, cpu, or gpu:<index>.")
+def _cli(pdf: Path, output: Path | None, device: str) -> None:
     out_path = pdf.with_suffix(".md") if output is None else output
     if out_path.resolve() == pdf.resolve():
         click.get_current_context().fail(f"refusing to overwrite source PDF: {pdf.resolve()}")
@@ -200,15 +220,7 @@ def _run_cli(pdf: Path, output: Path | None, device: str) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    cmd = click.Command(name="python -m tiny_harness.utils.ocr", context_settings={"help_option_names": ["-h", "--help"]}, params=[click.Argument(["pdf"], type=click.Path(path_type=Path)), click.Option(["-o", "--output"], type=click.Path(path_type=Path), default=None, help="Output Markdown path (default: <pdf>.md)."), click.Option(["-d", "--device"], type=str, default="auto", show_default=True, help="Inference device: auto, cpu, or gpu:<index>.")], callback=_run_cli)
-    try:
-        cmd.main(args=None if argv is None else list(argv), prog_name="python -m tiny_harness.utils.ocr", standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
-    except click.exceptions.Exit as err:
-        if err.exit_code:
-            sys.exit(err.exit_code)
+    run_cli(_cli, argv)
 
 
 if __name__ == "__main__":

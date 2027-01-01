@@ -15,6 +15,7 @@ from typing import Any
 import click
 from PIL import Image, ImageDraw, ImageFont
 
+from tiny_harness.utils.cli import run_cli
 from tiny_harness.utils.ocr import PdfOcr
 
 
@@ -150,20 +151,17 @@ class OcrSmoke:
         print(f"PASS ocr-e2e: device={device} resolved={resolved} generator={generator} images={len(sizes)} sizes={sizes} elapsed={time.time() - start:.1f}s")
 
 
-def _run_cli(device: str, generator: str, keep_dir: Path | None, expect_device: str | None) -> None:
+@click.command(name="python -m tests.e2e_ocr", context_settings={"help_option_names": ["-h", "--help"]})
+@click.option("-d", "--device", type=str, default="auto", show_default=True)
+@click.option("--generator", type=click.Choice(["pillow", "reportlab"]), default="pillow", show_default=True)
+@click.option("--keep-dir", type=click.Path(path_type=Path), default=None)
+@click.option("--expect-device", type=str, default=None)
+def _cli(device: str, generator: str, keep_dir: Path | None, expect_device: str | None) -> None:
     OcrSmoke(device=device, generator=generator, keep_dir=keep_dir, expect_device=expect_device)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    cmd = click.Command(name="python -m tests.e2e_ocr", context_settings={"help_option_names": ["-h", "--help"]}, params=[click.Option(["-d", "--device"], type=str, default="auto", show_default=True), click.Option(["--generator"], type=click.Choice(["pillow", "reportlab"]), default="pillow", show_default=True), click.Option(["--keep-dir"], type=click.Path(path_type=Path), default=None), click.Option(["--expect-device"], type=str, default=None)], callback=_run_cli)
-    try:
-        cmd.main(args=None if argv is None else list(argv), prog_name="python -m tests.e2e_ocr", standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
-    except click.exceptions.Exit as err:
-        if err.exit_code:
-            sys.exit(err.exit_code)
+    run_cli(_cli, argv)
 
 
 if __name__ == "__main__":

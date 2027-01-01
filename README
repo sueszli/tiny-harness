@@ -1,21 +1,3 @@
 just a silly little agent harness
 
 sandboxed with linux bubblewrap and seccomp
-
-PDF OCR (optional, isolated environment)
-
-Run in an isolated uv environment (first run downloads PaddleOCR models; set PADDLEOCR_LAYOUT_MODEL_DIR and PADDLEOCR_VL_MODEL_DIR to use local models):
-
-CPU:
-  uv run --no-project --python 3.12 --with 'paddleocr[doc-parser]==3.8.0' --with pillow --with pypdfium2 --with click --with paddlepaddle==3.2.1 python -m tiny_harness.utils.ocr input.pdf
-
-GPU (CUDA 12.6 Linux):
-  uv run --no-project --python 3.12 --with 'paddleocr[doc-parser]==3.8.0' --with pillow --with pypdfium2 --with click --with "paddlepaddle-gpu @ https://paddle-whl.cdn.bcebos.com/stable/cu126/paddlepaddle-gpu/paddlepaddle_gpu-3.2.1-cp312-cp312-linux_x86_64.whl" python -m tiny_harness.utils.ocr input.pdf
-
-Options and Python API (device defaults to auto: GPU when usable, else CPU):
-  python -m tiny_harness.utils.ocr input.pdf [-o output.md] [--device auto|cpu|gpu:0]
-  python -c 'from tiny_harness.utils.ocr import PdfOcr; print(PdfOcr("input.pdf"))'
-
-Opt-in end-to-end smoke test (real inference, outside default precommit):
-  python -m tests.e2e_ocr --device auto
-  python -m tests.e2e_ocr --device cpu
