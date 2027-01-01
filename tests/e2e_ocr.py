@@ -90,14 +90,14 @@ class OcrSmoke:
         return sum(count >= 15 for count in counts)
 
     @staticmethod
-    def _run_smoke(device: str, generator: str, out_dir: Path, check_only_output: bool) -> tuple[str, list[tuple[int, int]]]:
+    def _run_smoke(generator: str, out_dir: Path, check_only_output: bool) -> tuple[str, list[tuple[int, int]]]:
         with tempfile.TemporaryDirectory(prefix="e2e-ocr-src-") as src_name:
             src_dir = Path(src_name)
             pdf_path = OcrSmoke.build_synthetic_pdf(src_dir / "synthetic.pdf", generator=generator)
             md_path = out_dir / "synthetic.md"
             paddleocr: Any = importlib.import_module("paddleocr")
             with patch.object(paddleocr, "PaddleOCRVL", wraps=paddleocr.PaddleOCRVL) as pipeline:
-                ocr_main([str(pdf_path), "-o", str(md_path), "--device", device], standalone_mode=False)
+                ocr_main([str(pdf_path), "-o", str(md_path)], standalone_mode=False)
             pipeline.assert_called_once()
             assert list(src_dir.iterdir()) == [pdf_path], f"unexpected sidecar files in {src_dir}"
             pdf_path.unlink()
@@ -137,26 +137,25 @@ class OcrSmoke:
         assert matched_visual, f"no inline PNG crop matched expected chart visual colors (sizes={sizes})"
         return sizes
 
-    def __new__(cls, *, device: str = "auto", generator: str = "pillow", keep_dir: Path | None = None, expect_device: str | None = None) -> None:
+    def __new__(cls, *, generator: str = "pillow", keep_dir: Path | None = None, expect_device: str | None = None) -> None:
         cls._require_compute_node()
         start = time.time()
         if keep_dir is not None:
             keep_dir.mkdir(parents=True, exist_ok=True)
-            resolved, sizes = cls._run_smoke(device, generator, keep_dir, False)
+            resolved, sizes = cls._run_smoke(generator, keep_dir, False)
         else:
             with tempfile.TemporaryDirectory(prefix="e2e-ocr-out-") as out_name:
-                resolved, sizes = cls._run_smoke(device, generator, Path(out_name), True)
+                resolved, sizes = cls._run_smoke(generator, Path(out_name), True)
         assert expect_device is None or resolved == expect_device, f"expected resolved device {expect_device!r}, got {resolved!r}"
-        print(f"PASS ocr-e2e: device={device} resolved={resolved} generator={generator} images={len(sizes)} sizes={sizes} elapsed={time.time() - start:.1f}s")
+        print(f"PASS ocr-e2e: resolved={resolved} generator={generator} images={len(sizes)} sizes={sizes} elapsed={time.time() - start:.1f}s")
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
-@click.option("-d", "--device", type=str, default="auto", show_default=True)
 @click.option("--generator", type=click.Choice(["pillow", "reportlab"]), default="pillow", show_default=True)
 @click.option("--keep-dir", type=click.Path(path_type=Path), default=None)
 @click.option("--expect-device", type=str, default=None)
-def main(device: str, generator: str, keep_dir: Path | None, expect_device: str | None) -> None:
-    OcrSmoke(device=device, generator=generator, keep_dir=keep_dir, expect_device=expect_device)
+def main(generator: str, keep_dir: Path | None, expect_device: str | None) -> None:
+    OcrSmoke(generator=generator, keep_dir=keep_dir, expect_device=expect_device)
 
 
 if __name__ == "__main__":

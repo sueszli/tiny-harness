@@ -3,7 +3,6 @@ import importlib
 import io
 import math
 import os
-import re
 import sys
 import tempfile
 from contextlib import closing
@@ -17,16 +16,6 @@ from PIL import Image
 class PdfOcr:
     _VISUAL_LABELS: frozenset[str] = frozenset({"image", "chart", "figure"})
     _FORMULA_LABELS: frozenset[str] = frozenset({"display_formula", "formula"})
-    _GPU_PATTERN: re.Pattern[str] = re.compile(r"^gpu(?::(\d+))?$")
-
-    @staticmethod
-    def _gpu_count(paddle: Any) -> int:
-        if not paddle.device.is_compiled_with_cuda():
-            return 0
-        try:
-            return int(paddle.device.cuda.device_count())
-        except Exception:
-            return 0
 
     @staticmethod
     def _clamp_bbox(bbox: object, width: int, height: int) -> tuple[int, int, int, int]:
@@ -116,22 +105,18 @@ class PdfOcr:
             tmp_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _resolve_device(device: str) -> str:
-        normalized = device.strip().lower()
-        if normalized == "cpu":
+    def _resolve_device() -> str:
+        paddle: Any = importlib.import_module("paddle")
+        if not paddle.device.is_compiled_with_cuda():
             return "cpu"
-        if normalized == "auto":
-            return "gpu:0" if PdfOcr._gpu_count(importlib.import_module("paddle")) > 0 else "cpu"
-        matched = PdfOcr._GPU_PATTERN.fullmatch(normalized)
-        assert matched is not None, f"unsupported device {device!r}: expected 'auto', 'cpu', or 'gpu:<index>'"
-        index = int(matched.group(1) or 0)
-        count = PdfOcr._gpu_count(importlib.import_module("paddle"))
-        assert count > index, f"requested device 'gpu:{index}' is not usable (detected {count} CUDA devices)"
-        return f"gpu:{index}"
+        try:
+            return "gpu:0" if int(paddle.device.cuda.device_count()) > 0 else "cpu"
+        except Exception:
+            return "cpu"
 
     @staticmethod
-    def _convert(pdf_path: Path, device: str) -> str:
-        resolved_device = PdfOcr._resolve_device(device)
+    def _convert(pdf_path: Path) -> str:
+        resolved_device = PdfOcr._resolve_device()
         pypdfium2: Any = importlib.import_module("pypdfium2")
         paddleocr: Any = importlib.import_module("paddleocr")
         with closing(pypdfium2.PdfDocument(str(pdf_path))) as doc:
@@ -149,7 +134,7 @@ class PdfOcr:
         sections = [f"<!-- page {index + 1} -->\n\n{pages[index]}" if pages[index] else f"<!-- page {index + 1} -->" for index in range(total_pages)]
         return "\n\n".join(sections) + "\n"
 
-    def __new__(cls, pdf: str | Path, output: str | Path | None = None, *, device: str = "auto") -> Path:
+    def __new__(cls, pdf: str | Path, output: str | Path | None = None) -> Path:
         pdf_path = Path(pdf)
         assert pdf_path.is_file() and pdf_path.stat().st_size > 0, f"PDF file not found or empty: {pdf_path}"
         out_path = pdf_path.with_suffix(".md") if output is None else Path(output)
@@ -158,16 +143,15 @@ class PdfOcr:
             assert out_path.resolve() != pdf_path.resolve(), msg
             sys.exit(msg)
         assert not (out_path.exists() and out_path.is_dir()), f"output path is a directory: {out_path}"
-        cls._write_atomic(out_path, cls._convert(pdf_path, device))
+        cls._write_atomic(out_path, cls._convert(pdf_path))
         return out_path
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
 @click.argument("pdf", type=click.Path(path_type=Path))
 @click.option("-o", "--output", type=click.Path(path_type=Path), default=None)
-@click.option("-d", "--device", type=str, default="auto", show_default=True)
-def main(pdf: Path, output: Path | None, device: str) -> None:
-    click.echo(str(PdfOcr(pdf, output, device=device)))
+def main(pdf: Path, output: Path | None) -> None:
+    click.echo(str(PdfOcr(pdf, output)))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ import inspect
 import json
 from collections.abc import Callable, Collection, Iterator
 from functools import cache, partial
-from typing import Any, Literal, Self, get_args
+from typing import Any, Self, get_args
 
 import click
 from pydantic import ValidationError
@@ -10,7 +10,7 @@ from pydantic_core import ArgsKwargs
 
 from tiny_harness.agents.agent import Agent
 from tiny_harness.llms.model import Model, Reply
-from tiny_harness.llms.vllm import VLLM, Qwen9B
+from tiny_harness.llms.vllm import Qwen9B
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
@@ -181,13 +181,8 @@ def _model_option() -> Callable[[Any], Any]:
 @click.argument("task", type=str)
 @_model_option()
 @click.option("--system-prompt", type=str, default=None)
-@click.option("--backend", type=click.Choice(["gpu", "cpu"]), default=None)
-def main(task: str, model: type[Model], system_prompt: str | None, backend: Literal["gpu", "cpu"] | None) -> None:
-    if backend is None:
-        chosen = model()
-    else:
-        assert issubclass(model, VLLM), "--backend requires a vLLM model"
-        chosen = model(backend=backend)
+def main(task: str, model: type[Model], system_prompt: str | None) -> None:
+    chosen = model()
     assert isinstance(chosen, Model)
     with Sandbox(temporary=True, prefix="harness-") as sandbox:
         print(f"working in {sandbox.cwd}", flush=True)

@@ -1056,6 +1056,8 @@ def test_model_choices_are_the_discovered_models(monkeypatch: pytest.MonkeyPatch
     assert chosen == ["qwen9b", "goedel8b", *_cli_models(), "openai"]
     with pytest.raises(click.BadParameter, match=r"'gpt' is not one of"):
         _run_cli(monkeypatch, ["hi", "--model", "gpt"])
+    with pytest.raises(click.NoSuchOption, match="--backend"):
+        _run_cli(monkeypatch, ["hi", "--backend", "cpu"])
 
 
 def _checked_write(on_cwd: Callable[[Path], None], sandbox: Sandbox, path: str, content: str) -> None:

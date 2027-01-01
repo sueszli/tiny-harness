@@ -71,13 +71,13 @@ def _decode_inline_pngs(markdown: str) -> list[Image.Image]:
     return decoded
 
 
-def _selected_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paddle: Any, device: str) -> str:
+def _selected_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paddle: Any) -> str:
     pdf = tmp_path / "dev.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
     fake_pdfium, _ = _fake_pypdfium2([Image.new("RGB", (40, 40))])
     fake_ocr, init_calls = _fake_paddleocr([{"page_index": 0, "width": 40, "height": 40, "parsing_res_list": [{"block_label": "text", "block_bbox": [0, 0, 20, 20], "block_content": "ok"}]}])
     _install_fakes(monkeypatch, paddle=paddle, pypdfium2=fake_pdfium, paddleocr=fake_ocr)
-    PdfOcr(pdf, tmp_path / "dev.md", device=device)
+    PdfOcr(pdf, tmp_path / "dev.md")
     return str(init_calls[-1]["device"])
 
 
@@ -88,22 +88,14 @@ def test_lazy_import_and_tool_discovery() -> None:
     assert all(tool.__module__ != "tiny_harness.utils.ocr" for tool in discovered)
 
 
-def test_resolve_device_auto_and_explicit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    gpu2 = _fake_paddle(compiled=True, count=2)
-    assert _selected_device(tmp_path, monkeypatch, gpu2, "cpu") == "cpu"
-    assert _selected_device(tmp_path, monkeypatch, gpu2, "auto") == "gpu:0"
-    assert _selected_device(tmp_path, monkeypatch, gpu2, "gpu") == "gpu:0"
-    assert _selected_device(tmp_path, monkeypatch, gpu2, "gpu:1") == "gpu:1"
-    with pytest.raises(AssertionError, match="not usable"):
-        _selected_device(tmp_path, monkeypatch, gpu2, "gpu:2")
-    cpu_only = _fake_paddle(compiled=False, count=0)
-    assert _selected_device(tmp_path, monkeypatch, cpu_only, "auto") == "cpu"
-    with pytest.raises(AssertionError, match="not usable"):
-        _selected_device(tmp_path, monkeypatch, cpu_only, "gpu:0")
-    assert _selected_device(tmp_path, monkeypatch, _fake_paddle(compiled=True, count=RuntimeError("no driver")), "auto") == "cpu"
-    for bad in ("", "tpu", "cuda:0", "gpu:-1"):
-        with pytest.raises(AssertionError, match="unsupported device"):
-            _selected_device(tmp_path, monkeypatch, cpu_only, bad)
+def test_auto_device_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _selected_device(tmp_path, monkeypatch, _fake_paddle(compiled=True, count=2)) == "gpu:0"
+    assert _selected_device(tmp_path, monkeypatch, _fake_paddle(compiled=True, count=0)) == "cpu"
+    assert _selected_device(tmp_path, monkeypatch, _fake_paddle(compiled=False, count=0)) == "cpu"
+    assert _selected_device(tmp_path, monkeypatch, _fake_paddle(compiled=True, count=RuntimeError("no driver"))) == "cpu"
+    bad_ocr: Any = PdfOcr
+    with pytest.raises(TypeError):
+        bad_ocr(tmp_path / "dev.pdf", device="cpu")
 
 
 def test_no_silent_fallback_on_inference_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,7 +105,7 @@ def test_no_silent_fallback_on_inference_failure(tmp_path: Path, monkeypatch: py
     fake_ocr, init_calls = _fake_paddleocr(RuntimeError("CUDA OOM"))
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=True, count=1), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
     with pytest.raises(RuntimeError, match="CUDA OOM"):
-        PdfOcr(pdf, device="auto")
+        PdfOcr(pdf)
     assert len(init_calls) == 1 and init_calls[0]["device"] == "gpu:0"
     assert not (tmp_path / "doc.md").exists()
 
@@ -148,24 +140,24 @@ def test_multipage_conversion_order_and_inline_pngs(tmp_path: Path, monkeypatch:
 def test_errors_missing_pages_and_source_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     missing = tmp_path / "missing.pdf"
     with pytest.raises(AssertionError, match="not found or empty"):
-        PdfOcr(missing, device="cpu")
+        PdfOcr(missing)
     empty = tmp_path / "empty.pdf"
     empty.write_bytes(b"")
     with pytest.raises(AssertionError, match="not found or empty"):
-        PdfOcr(empty, device="cpu")
+        PdfOcr(empty)
     pdf = tmp_path / "source.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
     with pytest.raises(AssertionError, match="refusing to overwrite source PDF"):
-        PdfOcr(pdf, pdf, device="cpu")
+        PdfOcr(pdf, pdf)
     as_md = tmp_path / "source.md"
     as_md.write_bytes(b"%PDF-1.4\n")
     with pytest.raises(AssertionError, match="refusing to overwrite source PDF"):
-        PdfOcr(as_md, device="cpu")
+        PdfOcr(as_md)
     fake_pdfium, _ = _fake_pypdfium2([Image.new("RGB", (50, 50)), Image.new("RGB", (50, 50))])
     fake_ocr, _ = _fake_paddleocr([{"page_index": 0, "width": 50, "height": 50, "parsing_res_list": [{"block_label": "text", "block_bbox": [0, 0, 10, 10], "block_content": "only page 1"}]}])
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
     with pytest.raises(AssertionError, match="missing pages \\[2\\]"):
-        PdfOcr(pdf, device="cpu")
+        PdfOcr(pdf)
     assert not (tmp_path / "source.md").read_bytes().startswith(b"<!--")
 
 
@@ -176,14 +168,14 @@ def test_invalid_bbox_empty_content_and_missing_dep(tmp_path: Path, monkeypatch:
     bad_box_ocr, _ = _fake_paddleocr([{"page_index": 0, "width": 50, "height": 50, "parsing_res_list": [{"block_label": "image", "block_bbox": [40, 40, 10, 10], "block_content": ""}]}])
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=bad_box_ocr)
     with pytest.raises(AssertionError, match="invalid bbox"):
-        PdfOcr(pdf, device="cpu")
+        PdfOcr(pdf)
     empty_ocr, _ = _fake_paddleocr([{"page_index": 0, "width": 50, "height": 50, "parsing_res_list": []}])
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=empty_ocr)
     with pytest.raises(AssertionError, match="no content"):
-        PdfOcr(pdf, device="cpu")
-    monkeypatch.setattr(ocr.importlib, "import_module", Mock(side_effect=ModuleNotFoundError("No module named 'paddleocr'")))
-    with pytest.raises(ModuleNotFoundError, match="paddleocr"):
-        PdfOcr(pdf, device="cpu")
+        PdfOcr(pdf)
+    monkeypatch.setattr(ocr.importlib, "import_module", Mock(side_effect=ModuleNotFoundError("No module named 'paddle'")))
+    with pytest.raises(ModuleNotFoundError, match="paddle"):
+        PdfOcr(pdf)
 
 
 def test_cli_and_overwrite_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -193,15 +185,16 @@ def test_cli_and_overwrite_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     fake_pdfium, _ = _fake_pypdfium2([Image.new("RGB", (40, 40))])
     fake_ocr, _ = _fake_paddleocr([{"page_index": 0, "width": 40, "height": 40, "parsing_res_list": [{"block_label": "text", "block_bbox": [0, 0, 20, 20], "block_content": "hello"}]}])
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
-    ocr.main([str(pdf), "-o", str(out), "--device", "cpu"], standalone_mode=False)
+    ocr.main([str(pdf), "-o", str(out)], standalone_mode=False)
     assert capsys.readouterr().out.strip() == str(out) and "hello" in out.read_text(encoding="utf-8")
     with pytest.raises(AssertionError, match="refusing to overwrite source PDF"):
-        ocr.main([str(pdf), "-o", str(pdf), "--device", "cpu"], standalone_mode=False)
+        ocr.main([str(pdf), "-o", str(pdf)], standalone_mode=False)
     assert pdf.read_bytes() == b"%PDF-1.4\n"
     with pytest.raises(click.MissingParameter, match="pdf"):
         ocr.main([], standalone_mode=False)
-    with pytest.raises(click.NoSuchOption, match="--bogus"):
-        ocr.main([str(pdf), "--bogus"], standalone_mode=False)
+    for flag in ("--device", "-d", "--bogus"):
+        with pytest.raises(click.NoSuchOption, match=flag):
+            ocr.main([str(pdf), flag], standalone_mode=False)
 
 
 def test_e2e_smoke_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,14 +211,15 @@ def test_e2e_smoke_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     synth_md = smoke_dir / "synthetic.md"
     synth_md.write_text(f"<!-- page 1 -->\n\nMARIGOLD COPPER\n\n<!-- page 2 -->\n\nLANTERN\n\n![chart](data:image/png;base64,{b64})\n", encoding="utf-8")
     assert e2e_ocr.OcrSmoke.verify_markdown(synth_md) == [(100, 100)]
-    seen: list[tuple[str, str, Path | None, str | None]] = []
-    monkeypatch.setattr(e2e_ocr, "OcrSmoke", lambda *, device="auto", generator="pillow", keep_dir=None, expect_device=None: seen.append((device, generator, keep_dir, expect_device)))
-    e2e_ocr.main(["--device", "auto", "--expect-device", "gpu:0", "--generator", "pillow"], standalone_mode=False)
-    assert seen == [("auto", "pillow", None, "gpu:0")]
+    seen: list[tuple[str, Path | None, str | None]] = []
+    monkeypatch.setattr(e2e_ocr, "OcrSmoke", lambda *, generator="pillow", keep_dir=None, expect_device=None: seen.append((generator, keep_dir, expect_device)))
+    e2e_ocr.main(["--expect-device", "gpu:0", "--generator", "pillow"], standalone_mode=False)
+    assert seen == [("pillow", None, "gpu:0")]
     with pytest.raises(click.BadParameter, match=r"'latex' is not one of"):
         e2e_ocr.main(["--generator", "latex"], standalone_mode=False)
-    with pytest.raises(click.NoSuchOption, match="--bogus"):
-        e2e_ocr.main(["--bogus"], standalone_mode=False)
+    for flag in ("--device", "--bogus"):
+        with pytest.raises(click.NoSuchOption, match=flag):
+            e2e_ocr.main([flag], standalone_mode=False)
 
 
 def test_e2e_smoke_device_spy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,15 +232,17 @@ def test_e2e_smoke_device_spy(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_pdfium, _ = _fake_pypdfium2([p1, p2])
     fake_ocr, _ = _fake_paddleocr(results)
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=True, count=1), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
-    e2e_ocr.OcrSmoke(device="auto", expect_device="gpu:0")
+    e2e_ocr.OcrSmoke(expect_device="gpu:0")
     with pytest.raises(AssertionError, match="expected resolved device 'cpu', got 'gpu:0'"):
-        e2e_ocr.OcrSmoke(device="auto", expect_device="cpu")
+        e2e_ocr.OcrSmoke(expect_device="cpu")
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    e2e_ocr.OcrSmoke(expect_device="cpu")
 
 
 def test_source_overwrite_blocked_under_optimize(tmp_path: Path) -> None:
     pdf = tmp_path / "protected.pdf"
     pdf.write_bytes(b"%PDF-1.4\noriginal")
-    cli_proc = subprocess.run([sys.executable, "-O", "-m", "tiny_harness.utils.ocr", str(pdf), "-o", str(pdf), "--device", "cpu"], capture_output=True, text=True, check=False)
+    cli_proc = subprocess.run([sys.executable, "-O", "-m", "tiny_harness.utils.ocr", str(pdf), "-o", str(pdf)], capture_output=True, text=True, check=False)
     assert cli_proc.returncode != 0 and "refusing to overwrite source PDF" in cli_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
-    api_proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness.utils.ocr import PdfOcr; PdfOcr({str(pdf)!r}, {str(pdf)!r}, device='cpu')"], capture_output=True, text=True, check=False)
+    api_proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness.utils.ocr import PdfOcr; PdfOcr({str(pdf)!r}, {str(pdf)!r})"], capture_output=True, text=True, check=False)
     assert api_proc.returncode != 0 and "refusing to overwrite source PDF" in api_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
