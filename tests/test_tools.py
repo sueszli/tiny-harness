@@ -811,96 +811,23 @@ def test_dispatch_preserves_unrelated_report_fields(tmp_path: Path) -> None:
     assert json.loads(output) == {"report": "ok", "errors": ["failure"]}
 
 
-def _expected_velvet_request(prompt: str, signature: str) -> str:
-    syntax = inspect.cleandoc("""
-        Unrelated example of Velvet syntax (do not include it in your answer):
-        ```lean
-        import Velvet
-
-        method syntaxExample (ignored : Nat) returns (r : Nat)
-          ensures r = 0
-        do
-          return 0
-
-        prove_correct syntaxExample by
-          velvet_vcgen [syntaxExample] with finish
-        ```
-
-        Return one fenced Lean file. Start with `import Velvet` and use exactly this signature:
-        {signature}
-        Use `do` and `return` for the body and `prove_correct <method name> by` for the proof.
-        Do not add extra top-level definitions, guards, or imports.
-    """)
-    return f"{prompt}\n\n{syntax.format(signature=signature)}"
+def _capture_velvet_task(record: Callable[[str], None], content: str, task: str, sandbox: Sandbox) -> tuple[str, None]:
+    record(task)
+    (sandbox.cwd / "Program.lean").write_text(content, encoding="utf-8")
+    return "", None
 
 
-def test_velvet_author_hides_single_shot_options(tmp_path: Path) -> None:
-    assert set(VelvetAuthor.spec["function"]["parameters"]["properties"]) == {"prompt", "method", "signature"}
-    for option, value in (("single_shot", True), ("seed", 0)):
-        with pytest.raises(ValidationError, match="extra_forbidden"):
-            VelvetAuthor.validator.validate_python({"prompt": "p", option: value})
-        model = Mock(side_effect=AssertionError("model must not be called"))
-        calls = [("write", {"path": "x", "content": "x"}), ("velvet_author", {"prompt": "p", "signature": Const.SIGNATURE, option: value})]
-        skipped, error = dispatch(calls, Sandbox(tmp_path), discover_tools(), model)
-        assert "skipped" in skipped and option in error
-        model.assert_not_called()
-        assert not (tmp_path / "x").exists()
-
-
-def test_velvet_author_single_shot_api_and_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    for target, attr in ((ExecutionLoop, "__new__"), (CompileLean, "__new__"), (VerifyVelvet, "__new__"), (Sandbox, "__init__"), (Sandbox, "_execute")):
-        monkeypatch.setattr(target, attr, Mock(side_effect=AssertionError("unexpected execution")))
-    raw = "import Velvet\r\nmethod other (x : Int) returns (r : Int)\r\ndo\r\n  return x\r\n"
-    expected_raw = raw.replace("\r\n", "\n").strip()
-    model = Mock(return_value=[(raw, "stop", 7)])
-    assert VelvetAuthor("Return a.", model=model, signature=Const.SIGNATURE, single_shot=True, seed=0) == expected_raw
-    model.assert_called_once_with(requests=[(_expected_velvet_request("Return a.", Const.SIGNATURE), 0)])
-    model.reset_mock()
-    assert VelvetAuthor("Return a.", model=model, signature=Const.SIGNATURE, single_shot=True) == expected_raw
-    model.assert_called_once_with(requests=[(_expected_velvet_request("Return a.", Const.SIGNATURE), 0)])
-    prelude_prompt = "Return a.\nAssume this type is already declared:\n```lean\ninductive KeyTree where | leaf\n```\nDo not redefine it."
-    for tag in ("", "lean", "lean4", "velvet", "LEAN"):
-        model = Mock(return_value=[(f"Here is the answer:\r\n```{tag}\r\n{Const.BODY}```\r\nDone.", "stop", 1)])
-        assert VelvetAuthor(prelude_prompt, model=model, signature=Const.SIGNATURE, single_shot=True, seed=42) == Const.BODY
-        model.assert_called_once_with(requests=[(_expected_velvet_request(prelude_prompt, Const.SIGNATURE), 42)])
-
-
-def test_velvet_author_single_shot_responses_and_errors() -> None:
-    dropped = [(Const.BODY, "length", 5), (None, "length", 5), (None, "stop", 0), ("", "stop", 0), (" \t\n ", "stop", 0), ("import Velvet\0", "stop", 0), (f"```lean\n{Const.BODY}```\n```lean\n{Const.BODY}```", "stop", 0), ("```lean\nimport Velvet\n", "stop", 0), ("```python\nreturn 1\n```", "stop", 0), ("```lean\n  \n```", "stop", 0)]
-    for sample in dropped:
-        model = Mock(return_value=[sample])
-        assert VelvetAuthor("Return a.", model=model, signature=Const.SIGNATURE, single_shot=True, seed=0) is None
-    for finish in ("error", "content_filter", "", "tool_calls"):
-        with pytest.raises(AssertionError, match="unexpected model finish status"):
-            VelvetAuthor("Return a.", model=Mock(return_value=[(Const.BODY, finish, 0)]), signature=Const.SIGNATURE, single_shot=True, seed=0)
-    with pytest.raises(RuntimeError, match="provider down"):
-        VelvetAuthor("Return a.", model=Mock(side_effect=RuntimeError("provider down")), signature=Const.SIGNATURE, single_shot=True, seed=0)
-    for bad_batch in ([], [(Const.BODY, "stop", 0), (Const.BODY, "stop", 1)]):
-        with pytest.raises(ValueError):
-            VelvetAuthor("Return a.", model=Mock(return_value=bad_batch), signature=Const.SIGNATURE, single_shot=True, seed=0)
-
-
-def test_velvet_author_single_shot_validation() -> None:
+def test_velvet_author_task_includes_guidance_and_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    tasks: list[str] = []
+    source = Const.BODY + Const.PROOF
+    monkeypatch.setattr(CompileLean, "__new__", Mock(return_value=("ok", "")))
+    monkeypatch.setattr(VerifyVelvet, "__new__", Mock(return_value=("ok", "")))
+    monkeypatch.setattr(VelvetAuthor, "_write_source", lambda task, *, sandbox, **_kw: _capture_velvet_task(tasks.append, source, task, sandbox))
     model = Mock(side_effect=AssertionError("model must not be called"))
-    bad_calls: list[dict[str, Any]] = [{"prompt": "p", "single_shot": True}, {"prompt": "p", "method": "identity", "single_shot": True}, {"prompt": "p", "method": "identity", "signature": Const.SIGNATURE, "single_shot": True}, {"prompt": " \n\t ", "signature": Const.SIGNATURE, "single_shot": True}, {"prompt": "p", "signature": "def identity", "single_shot": True}, {"prompt": "p", "signature": "method 1bad (a : Int) returns (r : Int)", "single_shot": True}, {"prompt": "p", "signature": Const.SIGNATURE, "seed": 0}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": False, "seed": 1}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": True, "seed": True}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": True, "seed": False}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": True, "seed": "0"}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": True, "seed": 1.5}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": 1}, {"prompt": "p", "signature": Const.SIGNATURE, "single_shot": "true"}]
-    for kwargs in bad_calls:
-        with pytest.raises(AssertionError):
-            VelvetAuthor(**kwargs, model=model)
-    model.assert_not_called()
-
-
-def test_velvet_author_default_retains_verified_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = Mock(side_effect=AssertionError("requests must not be called"))
-    write = Mock(return_value=(Const.BODY, None))
-    verify = Mock(return_value=("fail", "no verified theorem identity.spec"))
-    monkeypatch.setattr(VelvetAuthor, "_write", write)
-    monkeypatch.setattr(VerifyVelvet, "__new__", verify)
-    assert VelvetAuthor("Return a.", model=model, signature=Const.SIGNATURE) is None
-    write.assert_called_once_with(f"Return a.\n\nUse exactly this signature:\n{Const.SIGNATURE}", "identity", model=model)
-    verify.assert_called_once_with(VerifyVelvet, Const.BODY, "identity")
-    model.assert_not_called()
-    verified = Const.BODY + Const.PROOF
-    write.return_value = (verified, None)
-    verify.return_value = ("ok", "")
-    assert VelvetAuthor("Return a.", model=model, signature=Const.SIGNATURE) == verified
+    assert set(VelvetAuthor.spec["function"]["parameters"]["properties"]) == {"prompt", "method", "signature"}
+    assert VelvetAuthor("Return a.", model=model, signature=Const.SIGNATURE) == source
+    assert VelvetAuthor("Return a.", "identity", model=model) == source
+    assert len(tasks) == 2
+    assert all("Unrelated example of Velvet syntax" in task and "method syntaxExample" in task and "method identity" in task for task in tasks)
+    assert f"Use exactly this signature:\n{Const.SIGNATURE}" in tasks[0] and "Use exactly this signature:" not in tasks[1]
     model.assert_not_called()

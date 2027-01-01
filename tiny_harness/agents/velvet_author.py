@@ -5,7 +5,6 @@ from inspect import cleandoc
 from typing import Annotated
 
 from lark import Lark, UnexpectedInput
-from markdown_it import MarkdownIt
 from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationError, ValidationInfo
 
 from tiny_harness.agents.agent import Agent
@@ -20,7 +19,6 @@ from tiny_harness.tools.write import Write
 
 class VelvetAuthor(Agent):
     _description = "Write and verify a Velvet method for a programming prompt. Provide either a method name or a signature that declares the method name. With neither, the method name is solve. In signature mode, return null for a rejected candidate."
-    _excluded_parameters = ("single_shot", "seed")
     _guidance = cleandoc("""
         Unrelated example of Velvet syntax (do not include it in Program.lean):
         ```lean
@@ -35,25 +33,6 @@ class VelvetAuthor(Agent):
         prove_correct syntaxExample by
           velvet_vcgen [syntaxExample] with finish
         ```
-    """)
-    _single_shot_syntax = cleandoc("""
-        Unrelated example of Velvet syntax (do not include it in your answer):
-        ```lean
-        import Velvet
-
-        method syntaxExample (ignored : Nat) returns (r : Nat)
-          ensures r = 0
-        do
-          return 0
-
-        prove_correct syntaxExample by
-          velvet_vcgen [syntaxExample] with finish
-        ```
-
-        Return one fenced Lean file. Start with `import Velvet` and use exactly this signature:
-        {signature}
-        Use `do` and `return` for the body and `prove_correct <method name> by` for the proof.
-        Do not add extra top-level definitions, guards, or imports.
     """)
 
     _declarations = r"method|prove_correct|import|def|theorem|lemma|example|axiom|unsafe|partial|native_decide|run_tac|sorryAx|syntax|macro\w*|elab\w*|notation|attribute|set_option|(?:builtin_)?initialize|instance|namespace|section|end|open|opaque|abbrev|structure|inductive|mutual|extern|implemented_by|panic|export|scoped|variable|universe|infix[lr]?|prefix|postfix|register_option|declare_syntax_cat"
@@ -231,38 +210,14 @@ class VelvetAuthor(Agent):
         assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", method), f"invalid method name: {method!r}"
         return prompt, method
 
-    @staticmethod
-    def _extract_lean_source(answer: str | None) -> str | None:
-        if answer is None:
-            return None
-        text = answer.replace("\r\n", "\n").strip()
-        if "\0" in text:
-            return None
-        blocks = [t for t in MarkdownIt("zero").enable("fence").parse(text + "\n") if t.type == "fence"]
-        if blocks:
-            block = blocks[0]
-            if len(blocks) != 1 or not block.map or block.map[1] - block.map[0] != block.content.count("\n") + 2:
-                return None
-            text = block.content if block.info.strip().lower() in ("", "lean", "lean4", "velvet") else ""
-        return text if text.strip() else None
-
-    @staticmethod
-    def _single_shot(prompt: str, signature: str, *, model: Model, seed: int) -> str | None:
-        request = f"{prompt}\n\n{VelvetAuthor._single_shot_syntax.format(signature=signature)}"
-        ((answer, finish, _),) = model(requests=[(request, seed)])
-        assert finish in ("stop", "length"), f"unexpected model finish status: {finish!r}"
-        if finish != "stop":
-            return None
-        return VelvetAuthor._extract_lean_source(answer)
-
-    @staticmethod
-    def _write_verified(prompt: str, method: str, *, model: Model, signature: str | None) -> str | None:
-        source, error = VelvetAuthor._write(prompt, method, model=model)
+    def __new__(cls, prompt: str, method: str | None = None, *, model: Model, signature: str | None = None) -> str | None:
+        prompt, method = cls._resolve_target(prompt, method, signature)
+        source, error = cls._write(prompt, method, model=model)
         if signature is not None:
             if source is None:
                 return None
             try:
-                body, proof = TypeAdapter(VelvetAuthor.Candidate).validate_python(source, context=signature)
+                body, proof = TypeAdapter(cls.Candidate).validate_python(source, context=signature)
             except ValidationError:
                 return None
             if proof is None:
@@ -274,14 +229,3 @@ class VelvetAuthor(Agent):
         status, output = VerifyVelvet(source, method, workspace=Sandbox)
         assert status == "ok", output
         return source
-
-    def __new__(cls, prompt: str, method: str | None = None, *, model: Model, signature: str | None = None, single_shot: bool = False, seed: int | None = None) -> str | None:
-        assert type(single_shot) is bool, "single_shot must be a bool"
-        target_prompt, method = cls._resolve_target(prompt, method, signature)
-        if single_shot:
-            assert signature is not None, "single_shot requires signature"
-            resolved_seed = 0 if seed is None else seed
-            assert type(resolved_seed) is int, "seed must be an int"
-            return cls._single_shot(prompt, signature, model=model, seed=resolved_seed)
-        assert seed is None, "seed requires single_shot=True"
-        return cls._write_verified(target_prompt, method, model=model, signature=signature)
