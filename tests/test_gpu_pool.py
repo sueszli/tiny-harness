@@ -1,4 +1,5 @@
 import asyncio
+import importlib.resources
 import importlib.util
 import threading
 import tomllib
@@ -72,13 +73,36 @@ def test_vllm_discovery_and_package_layout() -> None:
     assert discover_tools()
     assert hasattr(Model, "__enter__") and hasattr(Model, "__exit__") and hasattr(Model, "__call__")
     assert VLLM.__enter__ is Model.__enter__ and VLLM.__exit__ is not Model.__exit__ and not hasattr(VLLM, "Backend")
-    assert importlib.util.find_spec("tiny_harness.llms") is not None
-    packages = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["tool"]["setuptools"]["packages"]
+    assert importlib.util.find_spec("tiny_harness.llms") is not None and importlib.resources.files("tiny_harness.llms").joinpath("vllm.toml").is_file()
+    setuptools_cfg = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["tool"]["setuptools"]
+    assert "vllm.toml" in setuptools_cfg["package-data"]["tiny_harness.llms"]
+    packages = setuptools_cfg["packages"]
     if isinstance(packages, dict):
         find = packages["find"]
         assert find.get("namespaces") is True and {"tiny_harness", "tiny_harness.*"} <= set(find["include"]) and "tiny_harness.llms.local" not in find["include"]
     else:
         assert "tiny_harness.llms" in packages and "tiny_harness.llms.local" not in packages
+
+
+def test_vllm_toml_checkpoint_schema() -> None:
+    checkpoints = tomllib.loads(importlib.resources.files("tiny_harness.llms").joinpath("vllm.toml").read_text(encoding="utf-8"))
+    required = {"repo", "revision", "max_model_len", "max_tokens", "max_images", "gpu_memory_utilization", "enforce_eager", "strip_think"}
+    assert set(checkpoints) == {"qwen9b", "qwen27b", "goedel8b"}
+    assert VLLM.default_model in checkpoints
+    repos: list[str] = []
+    for alias, cfg in checkpoints.items():
+        assert isinstance(cfg, dict), alias
+        assert required <= set(cfg) <= (required | {"max_num_seqs"}), alias
+        assert isinstance(cfg["repo"], str) and cfg["repo"].strip(), alias
+        assert isinstance(cfg["revision"], str) and cfg["revision"].strip(), alias
+        assert type(cfg["max_model_len"]) is int and cfg["max_model_len"] > 0, alias
+        assert type(cfg["max_tokens"]) is int and 0 < cfg["max_tokens"] < cfg["max_model_len"], alias
+        assert cfg.get("max_num_seqs") is None or (type(cfg["max_num_seqs"]) is int and cfg["max_num_seqs"] > 0), alias
+        assert type(cfg["max_images"]) is int and cfg["max_images"] >= 0, alias
+        assert type(cfg["gpu_memory_utilization"]) in (int, float) and 0 < cfg["gpu_memory_utilization"] <= 1, alias
+        assert type(cfg["enforce_eager"]) is bool and type(cfg["strip_think"]) is bool, alias
+        repos.append(cfg["repo"])
+    assert len(repos) == len(set(repos))
 
 
 def _expected_pin(model_id: str) -> tuple[str, str, float, bool]:

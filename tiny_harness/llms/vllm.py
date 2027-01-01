@@ -1,12 +1,14 @@
 import asyncio
 import atexit
+import importlib.resources
 import io
 import json
 import math
 import os
 import threading
+import tomllib
 from contextlib import ExitStack
-from typing import Any, ClassVar, Literal, NamedTuple, cast, override
+from typing import Any, ClassVar, Literal, cast, override
 from uuid import uuid4
 
 from anyio.from_thread import start_blocking_portal
@@ -27,19 +29,7 @@ from tiny_harness.llms.model import Model, Reply
 
 
 class VLLM(Model):
-    class _Spec(NamedTuple):
-        repo: str
-        revision: str
-        max_model_len: int
-        max_tokens: int
-        max_num_seqs: int | None
-        max_images: int
-        gpu_memory_utilization: float
-        enforce_eager: bool
-        strip_think: bool
-
     default_model: ClassVar[str] = "qwen9b"
-    _specs: ClassVar[dict[str, _Spec]] = {"qwen9b": _Spec(repo="RedHatAI/Qwen3.5-9B-quantized.w8a8", revision="4257ccf0e5c6f87246fd96ea2e4fb16817101558", max_model_len=32768, max_tokens=8192, max_num_seqs=8, max_images=4, gpu_memory_utilization=0.85, enforce_eager=True, strip_think=True), "qwen27b": _Spec(repo="Qwen/Qwen3.8-27B", revision="37561816e66b5b9153b1b64c10968c18c1e6f4a0", max_model_len=262144, max_tokens=32768, max_num_seqs=None, max_images=8, gpu_memory_utilization=0.92, enforce_eager=False, strip_think=True), "goedel8b": _Spec(repo="Goedel-LM/Goedel-Code-Prover-8B", revision="858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef", max_model_len=8192, max_tokens=4096, max_num_seqs=1, max_images=0, gpu_memory_utilization=0.88, enforce_eager=True, strip_think=False)}
     repo: str
     revision: str
     model: str
@@ -50,18 +40,19 @@ class VLLM(Model):
     _strip_think: bool | None = None
 
     @staticmethod
-    def _spec(model: object) -> _Spec:
+    def _checkpoint(model: object) -> dict[str, Any]:
+        checkpoints = tomllib.loads(importlib.resources.files("tiny_harness.llms").joinpath("vllm.toml").read_text(encoding="utf-8"))
         if model is None:
-            return VLLM._specs[VLLM.default_model]
+            return checkpoints[VLLM.default_model]
         assert isinstance(model, str), "vLLM model must be a non-empty string"
         name = model.strip()
         assert name, "vLLM model must be a non-empty string"
-        if name in VLLM._specs:
-            return VLLM._specs[name]
-        for spec in VLLM._specs.values():
-            if spec.repo == name:
-                return spec
-        assert False, f"unknown vLLM model {model!r}; expected one of {', '.join(VLLM._specs)} or canonical repo ID"
+        if name in checkpoints:
+            return checkpoints[name]
+        for cfg in checkpoints.values():
+            if cfg["repo"] == name:
+                return cfg
+        assert False, f"unknown vLLM model {model!r}; expected one of {', '.join(checkpoints)} or canonical repo ID"
 
     @staticmethod
     def _resolve_thinking(reasoning_effort: object, enable_thinking: object) -> tuple[bool, Literal["on", "off"]]:
@@ -253,9 +244,9 @@ class VLLM(Model):
         return self._parse_reply(out, len(prompt), (tools, response_grammar, bool(images)))
 
     @staticmethod
-    def _resolve_config(spec: _Spec, limits: tuple[int | None, int | None, int | None]) -> tuple[bool, int, int, int | None, int]:
+    def _resolve_config(cfg: dict[str, Any], limits: tuple[int | None, int | None, int | None]) -> tuple[bool, int, int, int | None, int]:
         cpu = current_platform.is_cpu()
-        tokens, context, sequences = (2048, 8192, 1) if cpu else (spec.max_tokens, spec.max_model_len, spec.max_num_seqs)
+        tokens, context, sequences = (2048, 8192, 1) if cpu else (cfg["max_tokens"], cfg["max_model_len"], cfg.get("max_num_seqs"))
         raw = "1" if cpu else os.environ.get("TINY_HARNESS_GPU_POOL", "1")
         assert raw.isascii() and raw.isdigit() and raw[0] != "0", f"invalid TINY_HARNESS_GPU_POOL: {raw!r}"
         dp_size = int(raw)
@@ -270,9 +261,9 @@ class VLLM(Model):
         return cpu, token_budget, resolved_len, resolved_seqs, dp_size
 
     @staticmethod
-    def _engine_options(cpu: bool, thinking: bool, spec: _Spec) -> dict[str, Any]:
-        mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": spec.max_images, "video": 0}} if spec.max_images > 0 and not cpu else {}
-        return ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": spec.gpu_memory_utilization, **mm_opts}) | ({"reasoning_parser": "qwen3"} if thinking else {})
+    def _engine_options(cpu: bool, thinking: bool, cfg: dict[str, Any]) -> dict[str, Any]:
+        mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": cfg["max_images"], "video": 0}} if cfg["max_images"] > 0 and not cpu else {}
+        return ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": cfg["gpu_memory_utilization"], **mm_opts}) | ({"reasoning_parser": "qwen3"} if thinking else {})
 
     @override
     def __exit__(self, *_: object) -> None:
@@ -283,14 +274,14 @@ class VLLM(Model):
         self._stack.close()
 
     def __init__(self, *, model: str | None = None, reasoning_effort: Literal["on", "off"] | None = None, max_tokens: int | None = None, max_model_len: int | None = None, max_num_seqs: int | None = None, enable_thinking: bool | None = None) -> None:
-        spec = VLLM._spec(model)
+        cfg = VLLM._checkpoint(model)
         thinking, effort = VLLM._resolve_thinking(reasoning_effort, enable_thinking)
-        cpu, token_budget, resolved_len, resolved_seqs, dp_size = VLLM._resolve_config(spec, (max_tokens, max_model_len, max_num_seqs))
+        cpu, token_budget, resolved_len, resolved_seqs, dp_size = VLLM._resolve_config(cfg, (max_tokens, max_model_len, max_num_seqs))
         os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-        self.repo, self.revision, self.model = spec.repo, spec.revision, spec.repo
+        self.repo, self.revision, self.model = cfg["repo"], cfg["revision"], cfg["repo"]
         self.reasoning_effort, self.enable_thinking = effort, thinking
-        self.supports_images, self._max_images, self._strip_think = spec.max_images > 0 and not cpu, spec.max_images, spec.strip_think
+        self.supports_images, self._max_images, self._strip_think = cfg["max_images"] > 0 and not cpu, cfg["max_images"], cfg["strip_think"]
         self.token_budget, self.max_prompt_tokens = token_budget, resolved_len - token_budget
         self._close_lock = threading.Lock()
         with ExitStack() as stack:
@@ -298,7 +289,7 @@ class VLLM(Model):
             stack.callback(portal.call, portal.stop, True)
             self.portal, self.thread, self.loop = portal, portal.call(threading.current_thread), portal.call(asyncio.get_running_loop)
             stack.callback(self._close_portal, stack.pop_all())
-            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or spec.enforce_eager, disable_log_stats=True, **VLLM._engine_options(cpu, thinking, spec)))
+            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or cfg["enforce_eager"], disable_log_stats=True, **VLLM._engine_options(cpu, thinking, cfg)))
             stack.callback(self._stop_engine)
             atexit.register(self.__exit__)
             stack.callback(atexit.unregister, self.__exit__)
