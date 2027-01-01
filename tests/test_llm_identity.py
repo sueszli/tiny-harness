@@ -12,6 +12,7 @@ from tiny_harness.llms.antigravity import AntigravityNeonLow
 from tiny_harness.llms.claude import ClaudeHaiku
 from tiny_harness.llms.codex import CodexLuna
 from tiny_harness.llms.model import Reply
+from tiny_harness.llms.openai import Openai
 from tiny_harness.llms.pi import PiAstraLow
 from tiny_harness.llms.vllm import Qwen9B, Qwen27B
 
@@ -65,6 +66,18 @@ def test_openai_chat_exposes_provider_reported_model_not_requested(monkeypatch: 
 
     reply, err = mock_openai(monkeypatch, [(401, {"error": {"message": "bad key", "type": "invalid_request_error"}})], model="gpt-5.4")[0](Const.MSG, [])
     assert err is not None and reply.model is None
+
+
+def test_openai_explicit_model_reports_snapshot_and_clears_on_pinned_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    initial, _ = mock_openai(monkeypatch, [openai_payload(text=Const.DONE) | {"model": "gpt-6.3-astra-2026-05-01"}, openai_payload(text=Const.DONE) | {"model": None}, openai_payload(text=Const.DONE) | {"model": "gpt-5.4-2026-03-05"}])
+    initial.__exit__()
+    with Openai(model="gpt-6.3-astra", reasoning_effort="high") as model:
+        reply, err = model(Const.MSG, [])
+        assert err is None and reply.model == "gpt-6.3-astra-2026-05-01"
+        missing_reply, missing_err = model(Const.MSG, [])
+        assert missing_err is not None and missing_reply.model is None
+        mismatch_reply, mismatch_err = model(Const.MSG, [])
+        assert mismatch_err is not None and mismatch_reply.model is None
 
 
 def _assert_vllm_configs(model: Qwen9B, cfg9: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:

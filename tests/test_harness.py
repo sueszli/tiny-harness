@@ -18,7 +18,7 @@ from functools import cache, partial
 from inspect import cleandoc, isfunction
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Self, get_args
+from typing import Any, Self, cast, get_args
 from unittest.mock import AsyncMock, Mock
 
 import httpx2
@@ -795,23 +795,30 @@ def _mock_openai_handler(on_req: Callable[[tuple[str, dict[str, str], dict[str, 
     return httpx2.Response(status, json=body)
 
 
-def _mock_openai_client(handler: Callable[[httpx2.Request], httpx2.Response], **kwargs: Any) -> openai_sdk.OpenAI:
+def _mock_openai_client(handler: Callable[[httpx2.Request], httpx2.Response], clients: list[openai_sdk.OpenAI] | None = None, **kwargs: Any) -> openai_sdk.OpenAI:
     sdk = openai_sdk.OpenAI(**kwargs, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
     assert sdk.max_retries > 0
+    if clients is not None:
+        list.append(clients, sdk)
     return sdk
 
 
-def mock_openai(monkeypatch: pytest.MonkeyPatch, replies: list[dict[str, Any] | tuple[int, dict[str, Any]] | httpx2.Response], *, token: str = "sk-test-token", clear_env: bool = True, model: str | None = None) -> tuple[Openai, list[tuple[str, dict[str, str], dict[str, Any]]]]:
+def _patch_openai(monkeypatch: pytest.MonkeyPatch, replies: list[dict[str, Any] | tuple[int, dict[str, Any]] | httpx2.Response], *, token: str = "sk-test-token", clear_env: bool = True, clients: list[openai_sdk.OpenAI] | None = None) -> list[tuple[str, dict[str, str], dict[str, Any]]]:
     if clear_env:
-        for var in ("OPENAI_MODEL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_BASE_URL", "OPENAI_ADMIN_KEY", "OPENAI_WEBHOOK_SECRET", "OPENAI_CUSTOM_HEADERS"):
+        for var in ("OPENAI_MODEL", "OPENAI_REASONING_EFFORT", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_BASE_URL", "OPENAI_ADMIN_KEY", "OPENAI_WEBHOOK_SECRET", "OPENAI_CUSTOM_HEADERS"):
             monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", token)
-    if model is not None:
-        monkeypatch.setenv("OPENAI_MODEL", model)
     requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
     queue = list(replies)
     handler = lambda request: _mock_openai_handler(requests.append, lambda: queue.pop(0), request)
-    monkeypatch.setattr(openai_mod, "OpenAIClient", lambda **kwargs: _mock_openai_client(handler, **kwargs))
+    monkeypatch.setattr(openai_mod, "OpenAIClient", lambda **kwargs: _mock_openai_client(handler, clients, **kwargs))
+    return requests
+
+
+def mock_openai(monkeypatch: pytest.MonkeyPatch, replies: list[dict[str, Any] | tuple[int, dict[str, Any]] | httpx2.Response], *, token: str = "sk-test-token", clear_env: bool = True, model: str | None = None) -> tuple[Openai, list[tuple[str, dict[str, str], dict[str, Any]]]]:
+    requests = _patch_openai(monkeypatch, replies, token=token, clear_env=clear_env)
+    if model is not None:
+        monkeypatch.setenv("OPENAI_MODEL", model)
     return Openai(), requests
 
 
@@ -1022,6 +1029,129 @@ def test_openai_selects_model_from_env_at_init(monkeypatch: pytest.MonkeyPatch) 
     for body in (complete_body, chat_body):
         assert body["model"] == "gpt-4.1-mini" and body["store"] is False and "reasoning" not in body and "max_output_tokens" not in body
     assert "text" not in complete_body and chat_body["text"]["format"]["schema"]["required"] == ["content", "calls"]
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_openai_explicit_model_and_efforts(monkeypatch: pytest.MonkeyPatch, effort: Any) -> None:
+    done = json.dumps({"content": "Done.", "calls": []})
+    requests = _patch_openai(monkeypatch, [openai_payload(text="proof") | {"model": "gpt-test-2026-05-01"}, openai_payload(text=done) | {"model": "gpt-test-2026-05-01"}])
+    log: list[dict[str, Any]] = []
+    with Openai(model="  gpt-test  ", reasoning_effort=effort, sample_log=log) as model:
+        assert model.model == "gpt-test" and model.reasoning_effort == effort
+        assert model([{"role": "user", "content": "hi"}]) == "proof"
+        reply, err = model([{"role": "user", "content": "hi"}], [Write.spec])
+    assert err is None and reply.model == "gpt-test-2026-05-01"
+    assert all(url == "https://api.openai.com/v1/responses" for url, _, _ in requests)
+    assert all(body["model"] == "gpt-test" and body["reasoning"] == {"effort": effort} and body["max_output_tokens"] == 32768 and body["store"] is False for _, _, body in requests)
+    assert [entry["reasoning_effort"] for entry in log] == [effort, effort] and [entry["model"] for entry in log] == ["gpt-test-2026-05-01", "gpt-test-2026-05-01"]
+
+
+def test_openai_explicit_model_arbitrary_ids_and_service_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    done = json.dumps({"content": "Done.", "calls": []})
+    for req_model, resp_model in (("gpt-6.3-astra-2026-05-01", "gpt-6.3-astra-2026-05-01"), ("o3", "o3-2025-04-16"), ("future-model-2029", "future-model-2029-2029-01-01")):
+        requests = _patch_openai(monkeypatch, [openai_payload(text=done) | {"model": resp_model}])
+        with Openai(model=req_model, reasoning_effort="max") as model:
+            reply, err = model([{"role": "user", "content": "hi"}], [])
+        assert err is None and reply.model == resp_model and requests[0][2]["model"] == req_model and requests[0][2]["reasoning"] == {"effort": "max"}
+    _patch_openai(monkeypatch, [(400, {"error": {"message": "unsupported effort sk-test-token", "type": "invalid_request_error"}})])
+    with Openai(model="gpt-6.3-astra", reasoning_effort="none") as model:
+        reply, err = model([{"role": "user", "content": "hi"}], [])
+    assert err is not None and "[redacted]" in err and "sk-test-token" not in err and reply.model is None
+
+
+def test_openai_explicit_model_omits_effort_pins_and_validates_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    done = json.dumps({"content": "Done.", "calls": []})
+    for target in ("gpt-6.3-astra", "gpt-5.4"):
+        requests = _patch_openai(monkeypatch, [openai_payload(text="ok") | {"model": f"{target}-2026-05-01"}, openai_payload(text=done) | {"model": f"{target}-2026-05-01"}])
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1-mini")
+        monkeypatch.setenv("OPENAI_REASONING_EFFORT", "bogus")
+        log: list[dict[str, Any]] = []
+        with Openai(model=target, sample_log=log) as model:
+            assert model.reasoning_effort is None and model([{"role": "user", "content": "hi"}]) == "ok"
+            reply, err = model([{"role": "user", "content": "hi"}], [Write.spec])
+        assert err is None and reply.model == f"{target}-2026-05-01"
+        assert all(url == "https://api.openai.com/v1/responses" and body["model"] == target and "reasoning" not in body and body["max_output_tokens"] == 32768 for url, _, body in requests)
+        assert [entry["reasoning_effort"] for entry in log] == [None, None]
+    for req_model, bad_model in (("gpt-6.3-astra", None), ("gpt-6.3-astra", "gpt-5.4-2026-03-05"), ("gpt-6.3-astra", "gpt-6.3-astra-mini"), ("gpt-6.3-astra-2026-05-01", "gpt-6.3-astra-2026-05-01-2026-05-02")):
+        _patch_openai(monkeypatch, [openai_payload(text="ok") | {"model": bad_model}, openai_payload(text=done) | {"model": bad_model}])
+        with Openai(model=req_model) as model:
+            with pytest.raises(AssertionError, match="missing or unexpected OpenAI response model"):
+                model([{"role": "user", "content": "hi"}])
+            reply, err = model([{"role": "user", "content": "hi"}], [])
+            assert err == "error: openai failed: missing or unexpected OpenAI response model" and reply.model is None
+
+
+def test_openai_prompt_shorthand_and_validation(monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture) -> None:
+    done = json.dumps({"content": "ok", "calls": []})
+    schema: dict[str, Any] = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+    clients: list[openai_sdk.OpenAI] = []
+    requests = _patch_openai(monkeypatch, [openai_payload(text=done) | {"model": "gpt-6.3-astra"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}, openai_payload(text='{"ok": true}') | {"model": "gpt-6.3-astra"}], clients=clients)
+    close_spy = mocker.spy(Openai, "__exit__")
+    log: list[dict[str, Any]] = []
+    reply1, err1 = Openai("hi", model="gpt-6.3-astra", reasoning_effort="high", max_output_tokens=1024, max_retries=0, sample_log=log)
+    reply2, err2 = Openai(prompt="hi", model="gpt-6.3-astra", sample_log=log)
+    reply3, err3 = Openai("hi", [], response_grammar=schema, model="gpt-6.3-astra", reasoning_effort="medium")
+    assert err1 is None and err2 is None and err3 is None and reply1.model == "gpt-6.3-astra" and reply2.model == "gpt-6.3-astra" and reply3.content == '{"ok": true}'
+    assert close_spy.call_count == 3 and clients[0].max_retries == 0 and requests[0][2]["max_output_tokens"] == 1024 and requests[0][2]["reasoning"] == {"effort": "high"} and "reasoning" not in requests[1][2] and requests[2][2]["reasoning"] == {"effort": "medium"}
+    assert [entry["reasoning_effort"] for entry in log] == ["high", None]
+    for bad_kwargs in ({"model": ""}, {"model": "   "}, {"model": cast(Any, 123)}, {"reasoning_effort": cast(Any, "ultra")}, {"reasoning_effort": cast(Any, "")}, {"reasoning_effort": cast(Any, "HIGH")}, {"reasoning_effort": cast(Any, " high ")}, {"reasoning_effort": cast(Any, 123)}, {"max_output_tokens": 0}, {"max_output_tokens": -1}, {"max_output_tokens": 32769}, {"max_output_tokens": True}, {"max_retries": -1}, {"max_retries": True}):
+        with pytest.raises(AssertionError):
+            Openai(**bad_kwargs)
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "ultra")
+    with pytest.raises(AssertionError, match="invalid OpenAI reasoning_effort"):
+        Openai()
+
+
+def test_openai_env_reasoning_effort_precedence_and_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    done = json.dumps({"content": "Done.", "calls": []})
+    clients: list[openai_sdk.OpenAI] = []
+    requests = _patch_openai(monkeypatch, [openai_payload(text="ok"), openai_payload(text=done), openai_payload(text=done), openai_payload(text=done)], clients=clients)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "  low  ")
+    with Openai() as env_default:
+        monkeypatch.setenv("OPENAI_REASONING_EFFORT", "high")
+        assert env_default([{"role": "user", "content": "hi"}]) == "ok"
+    assert requests[0][0] == "https://proxy.example/v1/responses" and requests[0][2]["model"] == "gpt-5.4" and requests[0][2]["reasoning"] == {"effort": "low"} and requests[0][2]["max_output_tokens"] == 32768
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-6.3-astra")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "high")
+    log: list[dict[str, Any]] = []
+    with Openai(sample_log=log) as env_custom:
+        assert env_custom([{"role": "user", "content": "hi"}], [])[1] is None
+    assert requests[1][2]["model"] == "gpt-6.3-astra" and requests[1][2]["reasoning"] == {"effort": "high"} and "max_output_tokens" not in requests[1][2] and log[-1]["reasoning_effort"] == "high"
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "   ")
+    with Openai(max_output_tokens=1024, max_retries=0, sample_log=log) as capped:
+        assert capped.max_prompt_tokens == 272000 - 1024 and capped([{"role": "user", "content": "hi"}], [])[1] is None
+    assert requests[2][2]["max_output_tokens"] == 1024 and "reasoning" not in requests[2][2] and clients[2].max_retries == 0 and log[-1]["reasoning_effort"] is None
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "bogus")
+    with Openai(reasoning_effort="medium") as explicit_effort:
+        assert explicit_effort([{"role": "user", "content": "hi"}], [])[1] is None
+    assert requests[3][2]["reasoning"] == {"effort": "medium"}
+
+
+def test_openai_astra_low_compat_and_instance_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    done = json.dumps({"content": "Done.", "calls": []})
+    requests = _patch_openai(monkeypatch, [openai_payload(text=done) | {"model": "gpt-6.3-astra-2026-05-01"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}, openai_payload(text=done) | {"model": "other-model"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}])
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1-mini")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "bogus")
+    assert openai_mod.OpenaiAstraLow.default_model == "gpt-6.3-astra" and openai_mod.OpenaiAstraLow.reasoning_effort == "low"
+    for bad in ({"model": "gpt-5.4"}, {"model": "gpt-6.3-astra"}, {"reasoning_effort": "high"}, {"reasoning_effort": "low"}):
+        with pytest.raises(AssertionError, match="pinned OpenAI preset"):
+            openai_mod.OpenaiAstraLow(**cast(Any, bad))
+    with pytest.raises(AssertionError, match="pinned OpenAI preset"):
+        openai_mod.OpenaiAstraLow("hi", reasoning_effort="high")
+    log: list[dict[str, Any]] = []
+    with openai_mod.OpenaiAstraLow(max_output_tokens=2048, sample_log=log) as preset, Openai(model="gpt-6.3-astra", reasoning_effort="high", max_output_tokens=1024, sample_log=log) as high, Openai(model="gpt-6.3-astra", sample_log=log) as default_effort:
+        monkeypatch.delenv("OPENAI_MODEL")
+        monkeypatch.delenv("OPENAI_REASONING_EFFORT")
+        with Openai(sample_log=log) as unpinned:
+            assert preset([{"role": "user", "content": "hi"}], [])[1] is None and high([{"role": "user", "content": "hi"}], [])[1] is None and default_effort([{"role": "user", "content": "hi"}], [])[1] is None and unpinned([{"role": "user", "content": "hi"}], [])[1] is None and preset([{"role": "user", "content": "hi"}], [])[1] is None
+    assert [url for url, _, _ in requests] == ["https://api.openai.com/v1/responses", "https://api.openai.com/v1/responses", "https://api.openai.com/v1/responses", "https://proxy.example/v1/responses", "https://api.openai.com/v1/responses"]
+    assert [body.get("reasoning") for _, _, body in requests] == [{"effort": "low"}, {"effort": "high"}, None, {"effort": "xhigh"}, {"effort": "low"}]
+    assert [body.get("max_output_tokens") for _, _, body in requests] == [2048, 1024, 32768, 32768, 2048]
+    assert [entry["reasoning_effort"] for entry in log] == ["low", "high", None, "xhigh", "low"]
+    assert Openai.default_model == "gpt-5.4" and openai_mod.OpenaiAstraLow.default_model == "gpt-6.3-astra" and openai_mod.OpenaiAstraLow.reasoning_effort == "low"
 
 
 def test_main_imports_at_top() -> None:

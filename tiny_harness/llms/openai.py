@@ -1,12 +1,13 @@
 import base64
 import os
 import re
-from typing import Any, ClassVar, override
+from typing import Any, ClassVar, cast, get_args, override
 
 from httpx2 import HTTPError, InvalidURL
-from openai import APIStatusError, OpenAIError, omit
+from openai import APIStatusError, Omit, OpenAIError, omit
 from openai import OpenAI as OpenAIClient
 from openai.types.responses import Response, ResponseInputContentParam, ResponseInputParam, ResponseOutputMessage, ResponseOutputRefusal, ResponseOutputText, ResponseReasoningItem, ResponseTextConfigParam
+from openai.types.shared import ReasoningEffort
 from openai.types.shared_params import Reasoning
 
 from tiny_harness.llms.model import Model, Reply
@@ -22,7 +23,9 @@ class Openai(Model):
     _context = 272000
     _reserve = 32768
     _reasoning: ClassVar[Reasoning] = {"effort": "xhigh"}
+    _efforts: ClassVar[tuple[str, ...]] = tuple(value for option in get_args(ReasoningEffort) for value in ((option,) if isinstance(option, str) else get_args(option)) if isinstance(value, str))
     _strict_calls = True
+    reasoning_effort: ReasoningEffort
 
     @staticmethod
     def _api_key() -> str:
@@ -32,12 +35,50 @@ class Openai(Model):
         return token
 
     @staticmethod
+    def _validate_model(model: object) -> str:
+        assert isinstance(model, str), "OpenAI model must be a non-empty string"
+        selected = model.strip()
+        assert selected, "OpenAI model must be a non-empty string"
+        return selected
+
+    @staticmethod
+    def _validate_effort(effort: object) -> ReasoningEffort:
+        assert isinstance(effort, str) and effort in Openai._efforts, f"invalid OpenAI reasoning_effort {effort!r}; expected one of {', '.join(Openai._efforts)}"
+        return cast(ReasoningEffort, effort)
+
+    @staticmethod
     def _model_matches(expected: str, reported: str | None) -> bool:
         if reported == expected:
             return True
-        if not reported or not expected.startswith("gpt-"):
+        if not reported or re.search(r"-\d{4}-\d{2}-\d{2}$", expected):
             return False
         return re.fullmatch(re.escape(expected) + r"-\d{4}-\d{2}-\d{2}", reported) is not None
+
+    def _resolve_env_effort(self, reasoning_effort: ReasoningEffort, is_default: bool) -> ReasoningEffort:
+        if reasoning_effort is not None:
+            return Openai._validate_effort(reasoning_effort)
+        env_effort = os.environ.get("OPENAI_REASONING_EFFORT", "").strip()
+        if env_effort:
+            return Openai._validate_effort(env_effort)
+        return self._reasoning.get("effort") if is_default else None
+
+    def _resolve_config(self, model: str | None, reasoning_effort: ReasoningEffort, max_output_tokens: int | None) -> tuple[str, ReasoningEffort, int | None, int, bool]:
+        assert not self._pinned or (model is None and reasoning_effort is None), "pinned OpenAI preset does not accept model or reasoning_effort"
+        reserve = self._reserve
+        if max_output_tokens is not None:
+            assert type(max_output_tokens) is int and 0 < max_output_tokens <= reserve, "invalid OpenAI max_output_tokens"
+            reserve = max_output_tokens
+        if self._pinned:
+            return self.default_model, self._reasoning.get("effort"), reserve, reserve, True
+        if model is not None:
+            effort = None if reasoning_effort is None else Openai._validate_effort(reasoning_effort)
+            return Openai._validate_model(model), effort, reserve, reserve, True
+        override_model = os.environ.get("OPENAI_MODEL", "").strip()
+        selected = override_model or self.default_model
+        is_default = selected == self.default_model
+        effort = self._resolve_env_effort(reasoning_effort, is_default)
+        cap = reserve if max_output_tokens is not None or is_default else None
+        return selected, effort, cap, reserve, False
 
     def _error(self, error: Exception) -> str:
         body = (str(error) or type(error).__name__).removeprefix("openai failed:").strip() or type(error).__name__
@@ -103,13 +144,14 @@ class Openai(Model):
     def _send(self, instructions: str, payload: str | ResponseInputParam, text_format: ResponseTextConfigParam | None) -> tuple[str, dict[str, Any] | None, bool, str | None, str | None]:
         assert not self.closed, "openai client is closed"
         try:
-            default = self.model == self.default_model
-            response = self._client.responses.create(model=self.model, input=payload, max_output_tokens=self._reserve if default else omit, reasoning=self._reasoning if default else omit, text=text_format if text_format is not None else omit, store=False)
+            max_tokens = self._max_output_tokens if self._max_output_tokens is not None else omit
+            reasoning: Reasoning | Omit = {"effort": self.reasoning_effort} if self.reasoning_effort is not None else omit
+            response = self._client.responses.create(model=self.model, input=payload, max_output_tokens=max_tokens, reasoning=reasoning, text=text_format if text_format is not None else omit, store=False)
             text, usage, cut_off, model = Openai._parse(response)
             if self._pinned:
                 assert Openai._model_matches(self.model, model), "missing or unexpected OpenAI response model"
             if self.sample_log is not None:
-                list.append(self.sample_log, {"input": instructions, "model": model, "usage": usage, "reasoning_effort": self._reasoning.get("effort")})
+                list.append(self.sample_log, {"input": instructions, "model": model, "usage": usage, "reasoning_effort": self.reasoning_effort})
             return text, usage, cut_off, model, None
         except APIStatusError as e:
             if text_format is not None and (e.code == "context_length_exceeded" or e.status_code == 413):
@@ -147,21 +189,20 @@ class Openai(Model):
         self.closed = True
         self._client.close()
 
-    def __init__(self, *, max_output_tokens: int | None = None, max_retries: int | None = None, sample_log: list[dict[str, Any]] | None = None) -> None:
-        reserve = self._reserve
-        if max_output_tokens is not None:
-            assert 0 < max_output_tokens <= reserve
-            reserve = max_output_tokens
-        token = Openai._api_key()
-        override_model = "" if self._pinned else os.environ.get("OPENAI_MODEL", "").strip()
-        client = OpenAIClient(api_key=token, timeout=1800.0, base_url="https://api.openai.com/v1" if self._pinned else None)
+    def __init__(self, *, model: str | None = None, reasoning_effort: ReasoningEffort = None, max_output_tokens: int | None = None, max_retries: int | None = None, sample_log: list[dict[str, Any]] | None = None) -> None:
+        selected, effort, max_tokens, reserve, pinned = self._resolve_config(model, reasoning_effort, max_output_tokens)
         if max_retries is not None:
-            assert max_retries >= 0
+            assert type(max_retries) is int and max_retries >= 0, "invalid OpenAI max_retries"
+        token = Openai._api_key()
+        client = OpenAIClient(api_key=token, timeout=1800.0, base_url="https://api.openai.com/v1" if pinned else None)
+        if max_retries is not None:
             client.max_retries = max_retries
         self.sample_log = sample_log
-        self._reserve = reserve
+        self._max_output_tokens = max_tokens
+        self._pinned = pinned
         self._token = token
-        self.model = override_model or self.default_model
+        self.model = selected
+        self.reasoning_effort = effort
         self.max_prompt_tokens = self._context - reserve
         self._client = client
 
