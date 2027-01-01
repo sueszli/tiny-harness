@@ -6,7 +6,7 @@ import math
 import os
 import threading
 from contextlib import ExitStack
-from typing import Any, ClassVar, Literal, cast, override
+from typing import Any, ClassVar, cast, override
 from uuid import uuid4
 
 from anyio.from_thread import start_blocking_portal
@@ -27,7 +27,6 @@ from tiny_harness.llms.model import Model, Reply
 
 
 class VLLM(Model, abstract=True):
-    Backend = Literal["gpu", "cpu"]
     repo: ClassVar[str]
     revision: ClassVar[str]
     _max_model_len: ClassVar[int]
@@ -218,10 +217,8 @@ class VLLM(Model, abstract=True):
             return Reply(usage={"prompt_tokens": max(len(prompt) + added_image_tokens, self.max_prompt_tokens + 1), "completion_tokens": 0}), self.context_full_error
         return self._parse_reply(out, len(prompt), (tools, response_grammar, bool(images)))
 
-    def _resolve_config(self, backend: "VLLM.Backend", limits: tuple[int | None, int | None, int | None], enable_thinking: bool) -> tuple[bool, int, int, int | None, int]:
-        assert backend in ("gpu", "cpu"), f"unknown vLLM backend: {backend}"
-        cpu = backend == "cpu"
-        assert cpu == current_platform.is_cpu(), "CPU inference requires the CPU build of vLLM and --backend cpu"
+    def _resolve_config(self, limits: tuple[int | None, int | None, int | None], enable_thinking: bool) -> tuple[bool, int, int, int | None, int]:
+        cpu = current_platform.is_cpu()
         tokens, context, sequences = (2048, 8192, 1) if cpu else (self._max_tokens, self._max_model_len, self._max_num_seqs)
         raw = "1" if cpu else os.environ.get("TINY_HARNESS_GPU_POOL", "1")
         assert raw.isascii() and raw.isdigit() and raw[0] != "0", f"invalid TINY_HARNESS_GPU_POOL: {raw!r}"
@@ -245,8 +242,8 @@ class VLLM(Model, abstract=True):
             self.closed = True
         self._stack.close()
 
-    def __init__(self, *, backend: "VLLM.Backend" = "gpu", max_tokens: int | None = None, max_model_len: int | None = None, max_num_seqs: int | None = None, enable_thinking: bool = True) -> None:
-        cpu, token_budget, resolved_len, resolved_seqs, dp_size = self._resolve_config(backend, (max_tokens, max_model_len, max_num_seqs), enable_thinking)
+    def __init__(self, *, max_tokens: int | None = None, max_model_len: int | None = None, max_num_seqs: int | None = None, enable_thinking: bool = True) -> None:
+        cpu, token_budget, resolved_len, resolved_seqs, dp_size = self._resolve_config((max_tokens, max_model_len, max_num_seqs), enable_thinking)
         os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         self.token_budget = token_budget
