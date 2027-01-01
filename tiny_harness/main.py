@@ -1,8 +1,8 @@
 import inspect
 import json
 from collections.abc import Callable, Collection, Iterator
-from functools import cache, partial
-from typing import Any, Self, get_args
+from functools import partial
+from typing import Any, Self
 
 import click
 from pydantic import ValidationError
@@ -172,9 +172,9 @@ class ExecutionLoop:
 
 
 def _model_option() -> Callable[[Any], Any]:
-    model_spec = cache(lambda: get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1])
-    resolve: Callable[[click.Context, click.Parameter, str], type[Model]] = lambda _ctx, _param, value: model_spec().instance_from_str([value])
-    return click.option("--model", type=click.Choice(model_spec().choices), default=Qwen9B.name, show_default=True, callback=resolve)
+    models = Model.discover_models()
+    resolve: Callable[[click.Context, click.Parameter, str], type[Model]] = lambda _ctx, _param, value: models[value]
+    return click.option("--model", type=click.Choice(tuple(models)), default=Qwen9B.name, show_default=True, callback=resolve)
 
 
 @click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})

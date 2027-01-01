@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, get_args
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -65,8 +65,8 @@ def _stub_engine(monkeypatch: pytest.MonkeyPatch, *, generate: Callable[..., Asy
 def test_vllm_discovery_and_package_layout() -> None:
     assert importlib.util.find_spec("tiny_harness.llms.local") is None
     assert importlib.util.find_spec("tiny_harness.llms.pool") is None
-    spec = get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1]
-    models = {name: spec.instance_from_str([name]) for name in spec.choices}
+    models = Model.discover_models()
+    assert not hasattr(Model, "Choice")
     assert models["qwen9b"] is Qwen9B and models["qwen27b"] is Qwen27B and models["goedel8b"] is Goedel8B
     assert "model-pool" not in models and "qwen-pool" not in models
     assert discover_tools()

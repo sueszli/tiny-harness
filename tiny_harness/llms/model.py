@@ -9,12 +9,10 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
-from functools import partial
 from pathlib import Path
 from subprocess import Popen
-from types import SimpleNamespace
 from typing import IO, Annotated, Any, ClassVar, Literal, Self, overload, override
 
 import jsonyx
@@ -120,23 +118,6 @@ class Model:
             return model(messages, tools if tools is not None else [], response_grammar=response_grammar)
 
     @staticmethod
-    def _discover_models() -> dict[str, type["Model"]]:
-        discover_tools()
-        return dict(sorted(Model._models.items()))
-
-    @staticmethod
-    def _lookup(choices: dict[str, type["Model"]], args: Sequence[str]) -> type["Model"]:
-        return choices[args[0]]
-
-    @staticmethod
-    def _choice() -> Any:
-        choices = Model._discover_models()
-        spec = SimpleNamespace(choices=tuple(choices), instance_from_str=partial(Model._lookup, choices))
-        return Annotated[type["Model"], spec]
-
-    type Choice = Annotated[type["Model"], SimpleNamespace(constructor_factory=_choice)]
-
-    @staticmethod
     def _tokens(instructions: str) -> int:
         return len(instructions.encode()) // 3
 
@@ -205,6 +186,11 @@ class Model:
         if response_grammar is not None:
             return Reply(reply.reasoning, reply.content.strip(), reply.calls, reply.usage, reply.model, reply.error), None
         return Model._parse_calls(reply, self._strict_calls)
+
+    @staticmethod
+    def discover_models() -> dict[str, type["Model"]]:
+        discover_tools()
+        return dict(sorted(Model._models.items()))
 
     def __enter__(self) -> Self:
         return self

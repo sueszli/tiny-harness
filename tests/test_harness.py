@@ -18,7 +18,7 @@ from functools import cache, partial
 from inspect import cleandoc, isfunction
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Self, get_args
+from typing import Any, Self
 from unittest.mock import AsyncMock, Mock
 
 import click
@@ -52,11 +52,6 @@ from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
 from tiny_harness.tools.tool import Tool, discover_tools
 from tiny_harness.tools.write import Write
-
-
-def _discovered_models() -> dict[str, type[Model]]:
-    spec = get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1]
-    return {name: spec.instance_from_str([name]) for name in spec.choices}
 
 
 def _fake_model_respond(hooks: tuple[Callable[[list[dict[str, Any]]], None], Callable[[list[dict[str, object]]], None], Callable[[], str | Reply | tuple[Reply, str | None]]], messages: list[dict[str, Any]], tools: list[dict[str, object]], *, response_grammar: dict[str, Any] | None = None) -> tuple[Reply, str | None]:
@@ -622,7 +617,7 @@ def _assert_cli_launch(cls: type[HarnessWrapper], name: str, slug: str, command:
 @pytest.mark.parametrize("name", _cli_models())
 def test_a_cli_proposes_calls_that_the_harness_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     write = json.dumps({"content": "writing", "calls": [{"name": "write", "arguments": json.dumps({"path": "hi.txt", "content": "hello"})}]})
-    cls = _discovered_models()[name]
+    cls = Model.discover_models()[name]
     assert issubclass(cls, HarnessWrapper)
     slug, context = _cli_models()[name]
     assert cls.context_window == context
@@ -666,7 +661,7 @@ def test_a_cli_prompt_over_its_context_is_never_sent(tmp_path: Path, monkeypatch
 
 @pytest.mark.parametrize("name", _cli_models())
 def test_a_cli_completes_plain_text_and_turns_failures_into_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    cls = _discovered_models()[name]
+    cls = Model.discover_models()[name]
     assert issubclass(cls, HarnessWrapper)
     model, runs = fake_cli(tmp_path, monkeypatch, cls, ["proof"])
     assert model([{"role": "user", "content": "prove it"}]) == "proof"
@@ -1040,12 +1035,12 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
 
 def test_model_choices_are_the_discovered_models(monkeypatch: pytest.MonkeyPatch) -> None:
     chosen: list[str] = []
-    for model_type in _discovered_models().values():
+    for model_type in Model.discover_models().values():
         monkeypatch.setattr(model_type, "__call__", lambda self, *_: (chosen.append(self.name) or scripted(), None))
     monkeypatch.setattr(VLLM, "__init__", lambda self: None)
     monkeypatch.setattr(HarnessWrapper, "__init__", lambda self: None)
     monkeypatch.setattr(Openai, "__init__", lambda self: None)
-    models = _discovered_models()
+    models = Model.discover_models()
     assert {name for name, cls in models.items() if issubclass(cls, HarnessWrapper)} == _cli_models().keys()
     assert {name for name, cls in models.items() if issubclass(cls, Openai)} == {"openai"}
     assert list(models) == sorted([*_cli_models(), "goedel8b", "openai", "qwen27b", "qwen9b"])
@@ -1091,7 +1086,7 @@ def test_cli_uses_one_model_snapshot_for_choices_and_lookup(monkeypatch: pytest.
     monkeypatch.setattr(Goedel8B, "__call__", lambda self, *_: (chosen.append(self.name) or scripted(), None))
     monkeypatch.setattr(VLLM, "__init__", lambda self: None)
 
-    discover = mocker.spy(Model, "_discover_models")
+    discover = mocker.spy(Model, "discover_models")
     _run_cli(monkeypatch, ["hi", "--model", "goedel8b"])
     discover.assert_called_once_with()
     assert chosen == ["goedel8b"]
@@ -1127,7 +1122,8 @@ def test_custom_system_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
 @pytest.mark.parametrize("provider", [Reply, Model, HarnessWrapper, Openai, openai_mod.OpenaiAstraLow, VLLM, Qwen9B, Qwen27B, Goedel8B])
 def test_model_methods_are_private(provider: type[object]) -> None:
-    assert not {name for name, value in vars(provider).items() if not name.startswith("_") and (isfunction(value) or isinstance(value, (staticmethod, classmethod)))}
+    expected = {"discover_models"} if provider is Model else set()
+    assert {name for name, value in vars(provider).items() if not name.startswith("_") and (isfunction(value) or isinstance(value, (staticmethod, classmethod)))} == expected
 
 
 def test_llm_modules_have_no_public_functions_or_wrapper_classes() -> None:
@@ -1186,7 +1182,7 @@ def test_model_context_manager_and_sample(monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.mark.parametrize("name", _cli_models())
 def test_cli_models_context_manager_and_sample(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    cls, slug = _discovered_models()[name], _cli_models()[name][0]
+    cls, slug = Model.discover_models()[name], _cli_models()[name][0]
     assert issubclass(cls, HarnessWrapper)
     caller = threading.current_thread()
     model, runs = fake_cli(tmp_path, monkeypatch, cls, ["ans:first", "ans:second", "ans:first"])
