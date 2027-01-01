@@ -3,7 +3,7 @@ import json
 import sys
 from collections.abc import Callable, Collection, Iterator
 from functools import cache, partial
-from typing import Any, Literal, Self, get_args
+from typing import Any, Literal, Self, cast, get_args
 
 import click
 from pydantic import ValidationError
@@ -183,7 +183,7 @@ def _model_option() -> Callable[[Any], Any]:
 @_model_option()
 @click.option("--system-prompt", type=str, default=None)
 @click.option("--backend", type=click.Choice(["gpu", "cpu"]), default=None)
-def _cli(task: str, model: type[Model], system_prompt: str | None, backend: Literal["gpu", "cpu"] | None) -> None:
+def main(task: str, model: type[Model], system_prompt: str | None, backend: Literal["gpu", "cpu"] | None) -> None:
     if backend is None:
         chosen = model()
     else:
@@ -196,13 +196,9 @@ def _cli(task: str, model: type[Model], system_prompt: str | None, backend: Lite
             print(step, flush=True)
 
 
-def main() -> None:
-    try:
-        _cli.main(prog_name=_cli.name, standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
-
-
 if __name__ == "__main__":
-    main()
+    try:
+        main(prog_name=main.name, standalone_mode=False)
+    except click.ClickException:
+        cast(click.ClickException, sys.exception()).show()
+        sys.exit(cast(click.ClickException, sys.exception()).exit_code)
