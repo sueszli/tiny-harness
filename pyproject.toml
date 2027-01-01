@@ -24,6 +24,9 @@ dependencies = [
     "vllm>=0.31.0",
 ]
 
+[project.scripts]
+tiny-harness-ocr = "tiny_harness.utils.ocr:main"
+
 [dependency-groups]
 dev = ["ast-grep-cli==0.51.4", "prek==0.6.2", "pytest==9.2.0", "pytest-mock==3.17.0", "pytest-xdist==3.9.0", "ruff==0.17.3", "vulture==2.16", "pyrefly==1.4.0", "pyright==1.1.414", "types-boltons==26.2.0.20261221", "types-jsonschema==4.26.0.20261006", "with-tempfile==0.1.1"]
 

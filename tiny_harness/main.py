@@ -1,9 +1,8 @@
 import inspect
 import json
-import sys
 from collections.abc import Callable, Collection, Iterator
 from functools import partial
-from typing import Any, Literal, Self, get_args
+from typing import Any, Self
 
 import click
 from pydantic import ValidationError
@@ -11,7 +10,7 @@ from pydantic_core import ArgsKwargs
 
 from tiny_harness.agents.agent import Agent
 from tiny_harness.llms.model import Model, Reply
-from tiny_harness.llms.vllm import VLLM, Qwen9B
+from tiny_harness.llms.vllm import Qwen9B
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
@@ -172,13 +171,18 @@ class ExecutionLoop:
         yield _Step(Reply(), [], f"stopped after {max_steps} steps")
 
 
-def _run_cli(spec: Any, task: str, model: str, system_prompt: str | None, backend: Literal["gpu", "cpu"] | None) -> None:
-    model_cls: type[Model] = spec.instance_from_str([model])
-    if backend is None:
-        chosen = model_cls()
-    else:
-        assert issubclass(model_cls, VLLM), "--backend requires a vLLM model"
-        chosen = model_cls(backend=backend)
+def _model_choice() -> Callable[[Any], Any]:
+    models = Model.discover_models()
+    resolve: Callable[[click.Context, click.Parameter, str], type[Model]] = lambda _ctx, _param, value: models[value]
+    return click.option("--model", type=click.Choice(tuple(models)), default=Qwen9B.name, show_default=True, callback=resolve)
+
+
+@click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
+@click.argument("task", type=str)
+@_model_choice()
+@click.option("--system-prompt", type=str, default=None)
+def main(task: str, model: type[Model], system_prompt: str | None) -> None:
+    chosen = model()
     assert isinstance(chosen, Model)
     with Sandbox(temporary=True, prefix="harness-") as sandbox:
         print(f"working in {sandbox.cwd}", flush=True)
@@ -186,18 +190,5 @@ def _run_cli(spec: Any, task: str, model: str, system_prompt: str | None, backen
             print(step, flush=True)
 
 
-def main() -> None:
-    spec = get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1]
-    cmd = click.Command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]}, params=[click.Argument(["task"], type=str), click.Option(["--model"], type=click.Choice(spec.choices), default=Qwen9B.name, show_default=True), click.Option(["--system-prompt"], type=str, default=None), click.Option(["--backend"], type=click.Choice(["gpu", "cpu"]), default=None)], callback=partial(_run_cli, spec))
-    try:
-        cmd.main(prog_name="python -m tiny_harness.main", standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
-    except click.exceptions.Exit as err:
-        if err.exit_code:
-            sys.exit(err.exit_code)
-
-
 if __name__ == "__main__":
-    main()
+    main(prog_name=main.name, standalone_mode=False)

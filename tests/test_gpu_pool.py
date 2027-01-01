@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, get_args
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -65,13 +65,13 @@ def _stub_engine(monkeypatch: pytest.MonkeyPatch, *, generate: Callable[..., Asy
 def test_vllm_discovery_and_package_layout() -> None:
     assert importlib.util.find_spec("tiny_harness.llms.local") is None
     assert importlib.util.find_spec("tiny_harness.llms.pool") is None
-    spec = get_args(get_args(Model.Choice.__value__)[1].constructor_factory())[1]
-    models = {name: spec.instance_from_str([name]) for name in spec.choices}
+    models = Model.discover_models()
+    assert not hasattr(Model, "Choice")
     assert models["qwen9b"] is Qwen9B and models["qwen27b"] is Qwen27B and models["goedel8b"] is Goedel8B
     assert "model-pool" not in models and "qwen-pool" not in models
     assert discover_tools()
     assert hasattr(Model, "__enter__") and hasattr(Model, "__exit__") and hasattr(Model, "__call__")
-    assert VLLM.__enter__ is Model.__enter__ and VLLM.__exit__ is not Model.__exit__
+    assert VLLM.__enter__ is Model.__enter__ and VLLM.__exit__ is not Model.__exit__ and not hasattr(VLLM, "Backend")
     assert importlib.util.find_spec("tiny_harness.llms") is not None
     packages = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["tool"]["setuptools"]["packages"]
     if isinstance(packages, dict):
@@ -84,6 +84,7 @@ def test_vllm_discovery_and_package_layout() -> None:
 @pytest.mark.parametrize(("model_cls", "env_pool", "kwargs", "expected_dp", "expected_seqs", "expected_prompt_tokens"), [(Qwen9B, None, {}, 1, 8, 24576), (Qwen27B, None, {}, 1, None, 229376), (Goedel8B, None, {}, 1, 1, 4096), (Qwen9B, None, {"max_tokens": 28672, "max_num_seqs": 4}, 1, 4, 4096), (Qwen9B, "1", {}, 1, 8, 24576), (Qwen27B, "1", {}, 1, None, 229376), (Goedel8B, "1", {}, 1, 1, 4096), (Qwen9B, "2", {}, 2, 2, 24576), (Qwen27B, "2", {}, 2, 2, 229376), (Goedel8B, "2", {}, 2, 1, 4096), (Qwen9B, "2", {"max_tokens": 28672}, 2, 2, 4096), (Qwen9B, "2", {"max_num_seqs": 1}, 2, 1, 24576), (Qwen9B, "2", {"max_num_seqs": 8}, 2, 2, 24576), (Qwen9B, "4", {}, 4, 2, 24576), (Qwen27B, "4", {"max_tokens": 65536}, 4, 2, 196608)])
 def test_vllm_dp_size_and_max_num_seqs_cap_for_local_and_pooled(monkeypatch: pytest.MonkeyPatch, model_cls: type[VLLM], env_pool: str | None, kwargs: dict[str, int], expected_dp: int, expected_seqs: int | None, expected_prompt_tokens: int) -> None:
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: False)
     if env_pool is None:
         monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
     else:
@@ -101,9 +102,10 @@ def test_cpu_models(monkeypatch: pytest.MonkeyPatch, model_cls: type[VLLM]) -> N
     stub = _stub_engine(monkeypatch)
     monkeypatch.setenv("TINY_HARNESS_GPU_POOL", "4")
     monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: True)
-    with pytest.raises(AssertionError, match="--backend cpu"):
-        model_cls()
-    with model_cls(backend="cpu") as model:
+    bad_cls: Any = model_cls
+    with pytest.raises(TypeError):
+        bad_cls(backend="cpu")
+    with model_cls() as model:
         [args] = stub.args
         assert (args.model, args.revision) == (model_cls.repo, model_cls.revision)
         assert (args.data_parallel_size, args.max_num_seqs, args.max_model_len, model.max_prompt_tokens) == (1, 1, 8192, 6144)
@@ -114,7 +116,7 @@ def test_cpu_models(monkeypatch: pytest.MonkeyPatch, model_cls: type[VLLM]) -> N
 def test_cpu_limits_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     stub = _stub_engine(monkeypatch)
     monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: True)
-    with Qwen9B(backend="cpu", max_tokens=512, max_model_len=4096) as model:
+    with Qwen9B(max_tokens=512, max_model_len=4096) as model:
         assert model.max_prompt_tokens == 3584
         assert stub.args[0].language_model_only and not stub.events
     assert model.closed and stub.events == ["RedHatAI:shutdown:True"]
@@ -122,6 +124,7 @@ def test_cpu_limits_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("bad_pool", ["", "0", "01", "-1", "+2", " 2", "1.5", "abc", "²"])
 def test_vllm_rejects_invalid_gpu_pool_env_and_bool_limits_before_engine_start(monkeypatch: pytest.MonkeyPatch, bad_pool: str) -> None:
+    monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(vllm, "start_blocking_portal", lambda: pytest.fail("started portal"))
     monkeypatch.setattr(vllm.AsyncLLM, "from_engine_args", lambda _args: pytest.fail("started engine"))
     monkeypatch.setenv("TINY_HARNESS_GPU_POOL", bad_pool)
