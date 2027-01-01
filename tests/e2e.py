@@ -10,7 +10,7 @@ from pathlib import Path
 import click
 
 from tests.conftest import require_compute_node
-from tiny_harness.llms.vllm import VLLM, Qwen9B
+from tiny_harness.llms.vllm import Qwen9B
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
@@ -19,7 +19,7 @@ from tiny_harness.tools.read import Read
 
 class Validations:
     @staticmethod
-    def _write_and_run(model: VLLM) -> None:
+    def _write_and_run(model: Qwen9B) -> None:
         cwd = Path(tempfile.mkdtemp(prefix="e2e-"))
         start = time.time()
         steps = list(ExecutionLoop(model, "Write fib.py with a function fib(n) where fib(0) == 0 and fib(1) == 1, and make it print fib(10) when run. Run it to verify the result.", Sandbox(cwd)))
@@ -30,7 +30,7 @@ class Validations:
         print(f"PASS write+run: {len(steps)} steps, {time.time() - start:.0f}s")
 
     @staticmethod
-    def _edit(model: VLLM) -> None:
+    def _edit(model: Qwen9B) -> None:
         cwd = Path(tempfile.mkdtemp(prefix="e2e-"))
         (cwd / "stats.py").write_text("def mean(xs):\n    return sum(xs) / (len(xs) + 1)\n\n\nprint(mean([1, 2, 3]))\n")
         start = time.time()
@@ -44,7 +44,7 @@ class Validations:
         print(f"PASS read+edit: {len(steps)} steps, {time.time() - start:.0f}s")
 
     @staticmethod
-    def _two_agents(model: VLLM) -> None:
+    def _two_agents(model: Qwen9B) -> None:
         start = time.time()
         shared, own_a, own_b = (Path(tempfile.mkdtemp(prefix="e2e-")) for _ in range(3))
         counts = []
@@ -75,7 +75,7 @@ class Validations:
         return texts, expected
 
     @staticmethod
-    def _compaction(model: VLLM) -> None:
+    def _compaction(model: Qwen9B) -> None:
         cwd = Path(tempfile.mkdtemp(prefix="e2e-"))
         files = 20
         texts, expected = Validations._write_compaction_logs(cwd, files)
@@ -99,7 +99,7 @@ class Validations:
         print(f"PASS compaction: {len(steps)} steps, {compactions} compactions, {time.time() - start:.0f}s")
 
     @staticmethod
-    def _lean(model: VLLM) -> None:
+    def _lean(model: Qwen9B) -> None:
         cwd = Path(tempfile.mkdtemp(prefix="e2e-"))
         start = time.time()
         steps = list(ExecutionLoop(model, "First call write to create proof.lean containing a complete Lean 4 proof. Use the exact theorem statement `theorem add_zero' (n : Nat) : n + 0 = n` (keep the trailing apostrophe in add_zero') and append a proof using rfl. No imports or sorry. Then call compile_lean with identical source. Both calls are required.", Sandbox(cwd), max_steps=20))
@@ -117,7 +117,7 @@ class Validations:
             with Qwen9B(max_model_len=32768, max_tokens=8192) as model:
                 Validations._compaction(model)
             return
-        with Qwen9B(enable_thinking=False, max_model_len=16384, max_tokens=4096) as model:
+        with Qwen9B(reasoning_effort="off", max_model_len=16384, max_tokens=4096) as model:
             Validations._write_and_run(model)
             Validations._edit(model)
             Validations._two_agents(model)

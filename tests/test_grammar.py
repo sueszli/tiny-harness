@@ -12,18 +12,22 @@ from vllm.sampling_params import StructuredOutputsParams
 
 from tests.test_harness import fake_cli, load_tokenizer, mock_openai, openai_payload
 from tiny_harness.llms import vllm
-from tiny_harness.llms.antigravity import AntigravityNeonLow
-from tiny_harness.llms.claude import ClaudeHaiku
-from tiny_harness.llms.codex import CodexLuna
+from tiny_harness.llms.antigravity import Antigravity
+from tiny_harness.llms.claude import Claude
+from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper, Reply
-from tiny_harness.llms.pi import Pi, PiAstraLow
-from tiny_harness.llms.vllm import VLLM, Qwen9B, Qwen27B
+from tiny_harness.llms.pi import Pi
+from tiny_harness.llms.vllm import Qwen9B
 from tiny_harness.tools.write import Write
 
 
 class _C:
     VERDICT_SCHEMA: ClassVar[dict[str, Any]] = {"type": "object", "properties": {"verdict": {"enum": ["confirmed", "disputed"]}, "score": {"type": "integer", "minimum": 0, "maximum": 10}}, "required": ["verdict", "score"], "additionalProperties": False}
-    CLI_PROVIDERS: tuple[type[HarnessWrapper], ...] = (ClaudeHaiku, CodexLuna, AntigravityNeonLow, PiAstraLow)
+    CLI_PROVIDERS: tuple[type[HarnessWrapper], ...] = (Claude, Codex, Antigravity, Pi)
+    QWEN9B_REPO = "RedHatAI/Qwen3.5-9B-quantized.w8a8"
+    QWEN9B_REV = "4257ccf0e5c6f87246fd96ea2e4fb16817101558"
+    QWEN27B_REPO = "Qwen/Qwen3.8-27B"
+    QWEN27B_REV = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 
     def __new__(cls) -> None:
         return None
@@ -38,17 +42,17 @@ async def _recording_generate(state: SimpleNamespace, hooks: tuple[Callable[[Sam
 def _recording_engine(replies: list[str]) -> SimpleNamespace:
     queue = list(replies)
     params_seen: list[SamplingParams] = []
-    engine = SimpleNamespace(replies=queue, tokenizer=load_tokenizer(Qwen27B.repo, revision=Qwen27B.revision), params=params_seen, finish="stop")
+    engine = SimpleNamespace(replies=queue, tokenizer=load_tokenizer(_C.QWEN27B_REPO, revision=_C.QWEN27B_REV), params=params_seen, finish="stop")
     engine.get_tokenizer = lambda: engine.tokenizer
     engine.generate = lambda prompt, params, _request_id: _recording_generate(engine, (params_seen.append, lambda: queue.pop(0)), prompt, params)
     return engine
 
 
 @contextmanager
-def _qwen(replies: list[str], room: int = 100000) -> Iterator[tuple[VLLM, SimpleNamespace]]:
-    model = VLLM.__new__(VLLM)
+def _qwen(replies: list[str], room: int = 100000) -> Iterator[tuple[Qwen9B, SimpleNamespace]]:
+    model = Qwen9B.__new__(Qwen9B)
     engine = _recording_engine(replies)
-    model.engine, model.token_budget, model.max_prompt_tokens = engine, 100, room
+    model.engine, model.token_budget, model.max_prompt_tokens, model.enable_thinking = engine, 100, room, True
     with start_blocking_portal() as model.portal:
         yield model, engine
 
@@ -83,7 +87,7 @@ def test_deep_schema_recursion_rejected_cleanly(monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.parametrize("bad_schema", ["not-a-dict", {1: "a"}, {"properties": {1: {"type": "string"}}}, {"type": ("string", "null")}, {"$schema": "http://json-schema.org/draft-07/schema#"}, {"$schema": "https://json-schema.org/draft/2019-09/schema"}, {"type": "bogus"}, {"type": []}, {"type": "string", "pattern": "["}, {"type": "string", "minLength": -1}, {"type": "integer", "minimum": True}, {"type": "number", "multipleOf": 0}, {"type": "object", "required": "a"}, {"type": "object", "properties": 1}, {"default": float("nan")}])
 def test_invalid_schema_rejected_before_backend_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_schema: Any) -> None:
-    cli_model, runs = fake_cli(tmp_path, monkeypatch, CodexLuna, [])
+    cli_model, runs = fake_cli(tmp_path, monkeypatch, Codex, [])
     oa_model, requests = mock_openai(monkeypatch, [])
     with _qwen([]) as (vllm_model, engine):
         for model in (cli_model, oa_model, vllm_model):
@@ -141,7 +145,7 @@ def test_claude_grammar_handles_falsy_structured_output(tmp_path: Path, monkeypa
         events.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "StructuredOutput", "input": {}}]}})
     events.append({"type": "result", "is_error": False, "result": "", "structured_output": structured_output, "usage": {"output_tokens": 5}})
     raw = "\n".join(map(json.dumps, events))
-    model, _ = fake_cli(tmp_path, monkeypatch, ClaudeHaiku, [raw], raw=True)
+    model, _ = fake_cli(tmp_path, monkeypatch, Claude, [raw], raw=True)
     reply, err = model([{"role": "user", "content": "val"}], [], response_grammar={})
     assert err is None and reply.content == expected and reply.calls == []
 
@@ -149,7 +153,7 @@ def test_claude_grammar_handles_falsy_structured_output(tmp_path: Path, monkeypa
 def test_claude_unstructured_empty_result_with_null_structured_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     empty_null = json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": None, "usage": {"output_tokens": 0}})
     plain_null = json.dumps({"type": "result", "is_error": False, "result": "plain text", "structured_output": None, "usage": {"output_tokens": 5}})
-    model, _ = fake_cli(tmp_path, monkeypatch, ClaudeHaiku, [empty_null, empty_null, plain_null], raw=True)
+    model, _ = fake_cli(tmp_path, monkeypatch, Claude, [empty_null, empty_null, plain_null], raw=True)
     assert model([{"role": "user", "content": "hi"}]) == ""
     ambig_reply, ambig_err = model([{"role": "user", "content": "hi"}], [], response_grammar={"type": "null"})
     assert ambig_reply.content == "" and ambig_err is not None and ambig_err.startswith("error: reply violates response grammar:")
@@ -218,8 +222,8 @@ def test_vllm_grammar_engine_args_sampling_params_and_validation(monkeypatch: py
     monkeypatch.setattr(vllm.AsyncLLM, "from_engine_args", lambda args: _make_dummy_engine(args, seen_args.append))
     monkeypatch.setattr(vllm.atexit, "register", lambda _cb: None)
     monkeypatch.setattr(vllm.atexit, "unregister", lambda _cb: None)
-    with Qwen9B():
-        pass
+    with Qwen9B() as default_model:
+        assert default_model.enable_thinking is True and default_model.reasoning_effort == "on" and default_model.model == Qwen9B.repo
     assert seen_args[0].reasoning_parser == "qwen3"
     note_schema: dict[str, Any] = {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"], "additionalProperties": False}
     good = json.dumps({"note": "keep <tool_call> literal"})
@@ -232,7 +236,7 @@ def test_vllm_grammar_engine_args_sampling_params_and_validation(monkeypatch: py
 def _assert_cli_reply_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, msg: list[dict[str, Any]], pair: tuple[str, str]) -> None:
     good, bad = pair
     claude_streams = ["\n".join(map(json.dumps, [{"type": "assistant", "message": {"model": "claude-haiku-5-5-20260101", "content": []}}, {"type": "result", "is_error": False, "result": "", "structured_output": json.loads(raw), "usage": {"output_tokens": 5}}])) for raw in (good, bad)]
-    claude, _ = fake_cli(tmp_path, monkeypatch, ClaudeHaiku, claude_streams, raw=True)
+    claude, _ = fake_cli(tmp_path, monkeypatch, Claude, claude_streams, raw=True)
     reply, err = claude(msg, [], response_grammar=_C.VERDICT_SCHEMA)
     assert err is None and reply.model == "claude-haiku-5-5-20260101"
     bad_reply, bad_err = claude(msg, [], response_grammar=_C.VERDICT_SCHEMA)
@@ -240,12 +244,12 @@ def _assert_cli_reply_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ms
     over_reply, over_err = claude([{"role": "user", "content": "x" * 3 * claude.max_prompt_tokens}], [], response_grammar=_C.VERDICT_SCHEMA)
     assert over_err is not None and over_err.startswith("error: context full") and over_reply.model is None
     pi_streams = [json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "model": "gpt-6.3-astra", "responseModel": "gpt-5.4-2026-03-05", "content": [{"type": "text", "text": raw}], "usage": {"input": 10, "output": 5}}}) for raw in (good, bad)]
-    pi, _ = fake_cli(tmp_path, monkeypatch, PiAstraLow, pi_streams, raw=True)
+    pi, _ = fake_cli(tmp_path, monkeypatch, Pi, pi_streams, raw=True)
     reply, err = pi(msg, [], response_grammar=_C.VERDICT_SCHEMA)
     assert err is None and reply.model == "gpt-5.4-2026-03-05"
     bad_reply, bad_err = pi(msg, [], response_grammar=_C.VERDICT_SCHEMA)
     assert bad_err is not None and bad_err.startswith("error: reply violates response grammar:") and bad_reply.model == "gpt-5.4-2026-03-05"
-    for cls in (CodexLuna, AntigravityNeonLow):
+    for cls in (Codex, Antigravity):
         cli_model, _ = fake_cli(tmp_path, monkeypatch, cls, [good, bad])
         reply, err = cli_model(msg, [], response_grammar=_C.VERDICT_SCHEMA)
         assert err is None and reply.model is None
@@ -254,9 +258,9 @@ def _assert_cli_reply_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ms
 
 
 def _assert_vllm_reply_models(msg: list[dict[str, Any]], good: str, bad: str) -> None:
-    expected_vllm = f"{Qwen9B.repo}@{Qwen9B.revision}"
+    expected_vllm = f"{_C.QWEN9B_REPO}@{_C.QWEN9B_REV}"
     with _qwen([f"t</think>{good}", f"t</think>{bad}", "unclosed", f"t</think>{good}"]) as (vllm_model, engine):
-        setattr(engine, "model_config", SimpleNamespace(model=Qwen9B.repo, revision=Qwen9B.revision))
+        setattr(engine, "model_config", SimpleNamespace(model=_C.QWEN9B_REPO, revision=_C.QWEN9B_REV))
         reply, err = vllm_model(msg, [], response_grammar=_C.VERDICT_SCHEMA)
         assert err is None and reply.model == expected_vllm
         bad_reply, bad_err = vllm_model(msg, [], response_grammar=_C.VERDICT_SCHEMA)
@@ -267,7 +271,7 @@ def _assert_vllm_reply_models(msg: list[dict[str, Any]], good: str, bad: str) ->
         cut_reply, cut_err = vllm_model(msg, [], response_grammar=_C.VERDICT_SCHEMA)
         assert cut_err == "error: reply cut off. think less" and cut_reply.model == expected_vllm
     with _qwen([], room=1) as (small, small_engine):
-        setattr(small_engine, "model_config", SimpleNamespace(model=Qwen9B.repo, revision=Qwen9B.revision))
+        setattr(small_engine, "model_config", SimpleNamespace(model=_C.QWEN9B_REPO, revision=_C.QWEN9B_REV))
         over_reply, over_err = small(msg, [], response_grammar=_C.VERDICT_SCHEMA)
         assert over_err is not None and over_err.startswith("error: context full") and over_reply.model is None
 
@@ -307,13 +311,13 @@ def _antigravity_raw(text: str, model: Any = ..., *, include_model: bool = True)
 def test_codex_and_antigravity_grammar_report_actual_absent_and_changed_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     good, bad = json.dumps({"verdict": "confirmed", "score": 7}), json.dumps({"verdict": "maybe", "score": 7})
     msg: list[dict[str, Any]] = [{"role": "user", "content": "check"}]
-    for cls, make_raw, changed in ((CodexLuna, _codex_raw, "gpt-6-other"), (AntigravityNeonLow, _antigravity_raw, "gemini-4-other")):
-        streams = [make_raw(good, cls.model_name), make_raw(bad, cls.model_name), make_raw(good, include_model=False), make_raw(good, None), make_raw(good, "   "), make_raw(good, 123), make_raw(good, changed), make_raw(bad, changed)]
+    for cls, make_raw, expected_model, changed in ((Codex, _codex_raw, "gpt-6-luna", "gpt-6-other"), (Antigravity, _antigravity_raw, "gemini-4-neon-low", "gemini-4-other")):
+        streams = [make_raw(good, expected_model), make_raw(bad, expected_model), make_raw(good, include_model=False), make_raw(good, None), make_raw(good, "   "), make_raw(good, 123), make_raw(good, changed), make_raw(bad, changed)]
         cli, _ = fake_cli(tmp_path, monkeypatch, cls, streams, raw=True)
         reply, err = cli(msg, [], response_grammar=_C.VERDICT_SCHEMA)
-        assert err is None and reply.model == cls.model_name
+        assert err is None and reply.model == expected_model
         bad_reply, bad_err = cli(msg, [], response_grammar=_C.VERDICT_SCHEMA)
-        assert bad_err is not None and bad_err.startswith("error: reply violates response grammar:") and bad_reply.model == cls.model_name
+        assert bad_err is not None and bad_err.startswith("error: reply violates response grammar:") and bad_reply.model == expected_model
         for _ in range(4):
             absent_reply, absent_err = cli(msg, [], response_grammar=_C.VERDICT_SCHEMA)
             assert absent_err is None and absent_reply.model is None
@@ -340,7 +344,7 @@ def _record_template_call(orig_template: Callable[..., Any], sink: Callable[[dic
     return orig_template(*args, **kwargs)
 
 
-def _assert_disable_thinking_calls(model: VLLM, set_finish: Callable[[str], None], note_schema: dict[str, Any], ctx: tuple[list[SamplingParams], str]) -> None:
+def _assert_disable_thinking_calls(model: Qwen9B, set_finish: Callable[[str], None], note_schema: dict[str, Any], ctx: tuple[list[SamplingParams], str]) -> None:
     params_seen, good = ctx
     plain_reply, plain_err = model([{"role": "user", "content": "hi"}], [])
     assert plain_err is None and plain_reply.reasoning == "" and plain_reply.content == "plain answer" and plain_reply.calls == []
@@ -363,7 +367,6 @@ def _assert_disable_thinking_calls(model: VLLM, set_finish: Callable[[str], None
 
 def test_vllm_disable_thinking_plain_text_structured_outputs_and_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
-    assert VLLM.__new__(VLLM).enable_thinking is True
     note_schema: dict[str, Any] = {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"], "additionalProperties": False}
     good = json.dumps({"note": "keep <tool_call> literal"})
     seen_args, template_calls = [], []
@@ -382,7 +385,7 @@ def test_vllm_disable_thinking_plain_text_structured_outputs_and_sample(monkeypa
     with pytest.raises(AssertionError):
         bad_ctor(enable_thinking=1)
     assert seen_args == []
-    with Qwen9B(enable_thinking=False) as model:
-        assert not hasattr(seen_args[0], "reasoning_parser") and model.enable_thinking is False
+    with Qwen9B(reasoning_effort="off") as model:
+        assert not hasattr(seen_args[0], "reasoning_parser") and model.enable_thinking is False and model.reasoning_effort == "off"
         _assert_disable_thinking_calls(model, lambda value: setattr(engine, "finish", value), note_schema, (engine.params, good))
     assert template_calls and all(call.get("enable_thinking") is False and "reasoning_effort" not in call for call in template_calls)

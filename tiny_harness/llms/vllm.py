@@ -6,10 +6,11 @@ import math
 import os
 import threading
 from contextlib import ExitStack
-from typing import Any, ClassVar, cast, override
+from dataclasses import InitVar, dataclass, field
+from typing import Any, ClassVar, Literal, cast, override
 from uuid import uuid4
 
-from anyio.from_thread import start_blocking_portal
+from anyio.from_thread import BlockingPortal, start_blocking_portal
 from PIL import Image
 from vllm import AsyncEngineArgs, SamplingParams
 from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
@@ -26,7 +27,8 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from tiny_harness.llms.model import Model, Reply
 
 
-class VLLM(Model, abstract=True):
+@dataclass(kw_only=True, eq=False, repr=False)
+class _VLLM(Model, abstract=True):
     repo: ClassVar[str]
     revision: ClassVar[str]
     _max_model_len: ClassVar[int]
@@ -35,7 +37,32 @@ class VLLM(Model, abstract=True):
     _max_images: ClassVar[int] = 0
     _gpu_memory_utilization: ClassVar[float] = 0.92
     _enforce_eager: ClassVar[bool] = False
-    enable_thinking: bool = True
+    _strip_think: ClassVar[bool | None] = None
+
+    max_tokens: InitVar[int | None] = None
+    max_model_len: InitVar[int | None] = None
+    max_num_seqs: InitVar[int | None] = None
+    reasoning_effort: Literal["on", "off"] | None = None
+    enable_thinking: bool | None = None
+    model: str = field(init=False)
+    token_budget: int = field(init=False)
+    portal: BlockingPortal = field(init=False)
+    thread: threading.Thread = field(init=False)
+    loop: asyncio.AbstractEventLoop = field(init=False)
+    engine: Any = field(init=False)
+    _close_lock: threading.Lock = field(init=False)
+    _stack: ExitStack = field(init=False)
+
+    @staticmethod
+    def _resolve_thinking(reasoning_effort: object, enable_thinking: object) -> tuple[bool, Literal["on", "off"]]:
+        assert reasoning_effort is None or (isinstance(reasoning_effort, str) and reasoning_effort in ("on", "off")), f"invalid vLLM reasoning_effort {reasoning_effort!r}; expected 'on' or 'off'"
+        assert enable_thinking is None or type(enable_thinking) is bool, "invalid vLLM enable_thinking"
+        if reasoning_effort is not None:
+            thinking = reasoning_effort == "on"
+            assert enable_thinking is None or enable_thinking is thinking, "conflicting vLLM reasoning_effort and enable_thinking"
+        else:
+            thinking = True if enable_thinking is None else enable_thinking
+        return thinking, "on" if thinking else "off"
 
     def _loaded_model(self) -> str | None:
         config = getattr(self.engine, "model_config", None) or getattr(getattr(self.engine, "vllm_config", None), "model_config", None)
@@ -91,21 +118,21 @@ class VLLM(Model, abstract=True):
     def _render_message(message: dict[str, Any], supports_images: bool, image_count: int) -> dict[str, Any]:
         item = {key: value for key, value in message.items() if key != "images"}
         if "reasoning" in item:
-            item["reasoning_content"] = VLLM._scrub(item["reasoning"], image_count)
+            item["reasoning_content"] = _VLLM._scrub(item["reasoning"], image_count)
         if supports_images and (images := message.get("images")):
-            parts: list[dict[str, str]] = [{"type": "text", "text": VLLM._scrub(item["content"], image_count)}]
+            parts: list[dict[str, str]] = [{"type": "text", "text": _VLLM._scrub(item["content"], image_count)}]
             for label, _ in images:
-                parts.append({"type": "text", "text": f"\nRendered image: {VLLM._scrub(label, image_count)}\n"})
+                parts.append({"type": "text", "text": f"\nRendered image: {_VLLM._scrub(label, image_count)}\n"})
                 parts.append({"type": "image"})
             item["content"] = parts
         elif image_count and isinstance(item.get("content"), str):
-            item["content"] = VLLM._scrub(item["content"], image_count)
+            item["content"] = _VLLM._scrub(item["content"], image_count)
         return item
 
     def _tokenize(self, messages: list[dict[str, Any]], tools: list[dict[str, object]]) -> list[int]:
         self._ready()
         image_count = sum(len(message.get("images", ())) for message in messages) if self.supports_images else 0
-        rendered = [VLLM._render_message(message, self.supports_images, image_count) for message in messages]
+        rendered = [_VLLM._render_message(message, self.supports_images, image_count) for message in messages]
         tokenizer = self.engine.get_tokenizer()
         template = cast(list[ChatCompletionMessageParam], rendered)
         if self.enable_thinking:
@@ -125,10 +152,8 @@ class VLLM(Model, abstract=True):
         tokens = len(result.token_ids)
         if finish != "stop":
             return (None, finish, tokens)
-        if isinstance(self, Goedel8B):
-            return (result.text, finish, tokens)
-        assert isinstance(self, (Qwen9B, Qwen27B)), f"sample does not support {type(self).__name__}"
-        if not self.enable_thinking:
+        assert self._strip_think is not None, f"sample does not support {type(self).__name__}"
+        if not self._strip_think or not self.enable_thinking:
             return (result.text, finish, tokens)
         *reasoning, answer = result.text.split("</think>")
         malformed = not reasoning or "<think>" in answer
@@ -142,7 +167,7 @@ class VLLM(Model, abstract=True):
     @override
     def _sample(self, requests: list[tuple[str, int]]) -> list[Model.Sample]:
         self._ready()
-        assert isinstance(self, (Qwen9B, Qwen27B, Goedel8B)), f"sample does not support {type(self).__name__}"
+        assert self._strip_think is not None, f"sample does not support {type(self).__name__}"
         prompts: dict[str, list[int]] = {}
         for text in dict.fromkeys(text for text, _ in requests):
             prompt = self._tokenize([{"role": "user", "content": text}], [])
@@ -163,7 +188,7 @@ class VLLM(Model, abstract=True):
         for png in raw_images:
             with Image.open(io.BytesIO(png)) as img:
                 images.append(img.convert("RGB"))
-        return images, sum(VLLM._vision_tokens(img.width, img.height) - 1 for img in images)
+        return images, sum(_VLLM._vision_tokens(img.width, img.height) - 1 for img in images)
 
     def _parse_tool_reply(self, tokenizer: Any, request: ChatCompletionRequest, parts: tuple[str, str, str, dict[str, Any], str]) -> tuple[Reply, str | None]:
         text, reasoning, content, usage, finish_reason = parts
@@ -205,7 +230,7 @@ class VLLM(Model, abstract=True):
         if len(raw_images) > self._max_images:
             return Reply(usage={"prompt_tokens": self.max_prompt_tokens + 1, "completion_tokens": 0}), self.context_full_error
         prompt = self._tokenize(messages, tools)
-        images, added_image_tokens = VLLM._decode_images(raw_images)
+        images, added_image_tokens = _VLLM._decode_images(raw_images)
         if len(prompt) + added_image_tokens > self.max_prompt_tokens:
             return Reply(usage={"prompt_tokens": len(prompt) + added_image_tokens, "completion_tokens": 0}), self.context_full_error
         structured = StructuredOutputsParams(json=response_grammar) if response_grammar is not None else None
@@ -217,7 +242,7 @@ class VLLM(Model, abstract=True):
             return Reply(usage={"prompt_tokens": max(len(prompt) + added_image_tokens, self.max_prompt_tokens + 1), "completion_tokens": 0}), self.context_full_error
         return self._parse_reply(out, len(prompt), (tools, response_grammar, bool(images)))
 
-    def _resolve_config(self, limits: tuple[int | None, int | None, int | None], enable_thinking: bool) -> tuple[bool, int, int, int | None, int]:
+    def _resolve_config(self, limits: tuple[int | None, int | None, int | None]) -> tuple[bool, int, int, int | None, int]:
         cpu = current_platform.is_cpu()
         tokens, context, sequences = (2048, 8192, 1) if cpu else (self._max_tokens, self._max_model_len, self._max_num_seqs)
         raw = "1" if cpu else os.environ.get("TINY_HARNESS_GPU_POOL", "1")
@@ -229,10 +254,13 @@ class VLLM(Model, abstract=True):
         resolved_seqs = sequences if max_num_seqs is None else max_num_seqs
         assert type(token_budget) is int and type(resolved_len) is int and 0 < token_budget < resolved_len
         assert resolved_seqs is None or (type(resolved_seqs) is int and resolved_seqs > 0)
-        assert type(enable_thinking) is bool
         if dp_size > 1:
             resolved_seqs = min(2, resolved_seqs or 2)
         return cpu, token_budget, resolved_len, resolved_seqs, dp_size
+
+    def _engine_options(self, cpu: bool, thinking: bool) -> dict[str, Any]:
+        mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": self._max_images, "video": 0}} if self._max_images > 0 and not cpu else {}
+        return ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": self._gpu_memory_utilization, **mm_opts}) | ({"reasoning_parser": "qwen3"} if thinking else {})
 
     @override
     def __exit__(self, *_: object) -> None:
@@ -242,52 +270,49 @@ class VLLM(Model, abstract=True):
             self.closed = True
         self._stack.close()
 
-    def __init__(self, *, max_tokens: int | None = None, max_model_len: int | None = None, max_num_seqs: int | None = None, enable_thinking: bool = True) -> None:
-        cpu, token_budget, resolved_len, resolved_seqs, dp_size = self._resolve_config((max_tokens, max_model_len, max_num_seqs), enable_thinking)
+    def __post_init__(self, max_tokens: int | None, max_model_len: int | None, max_num_seqs: int | None) -> None:
+        thinking, effort = _VLLM._resolve_thinking(self.reasoning_effort, self.enable_thinking)
+        cpu, token_budget, resolved_len, resolved_seqs, dp_size = self._resolve_config((max_tokens, max_model_len, max_num_seqs))
         os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-        self.token_budget = token_budget
-        self.enable_thinking = enable_thinking
-        self.max_prompt_tokens = resolved_len - token_budget
+        self.model, self.reasoning_effort, self.enable_thinking = self.repo, effort, thinking
+        self.supports_images = self._max_images > 0 and not cpu
+        self.token_budget, self.max_prompt_tokens = token_budget, resolved_len - token_budget
         self._close_lock = threading.Lock()
         with ExitStack() as stack:
             portal = stack.enter_context(start_blocking_portal())
             stack.callback(portal.call, portal.stop, True)
-            self.portal = portal
-            self.thread = portal.call(threading.current_thread)
-            self.loop = portal.call(asyncio.get_running_loop)
+            self.portal, self.thread, self.loop = portal, portal.call(threading.current_thread), portal.call(asyncio.get_running_loop)
             stack.callback(self._close_portal, stack.pop_all())
-            mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": self._max_images, "video": 0}} if self.supports_images else {}
-            options: dict[str, Any] = ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": self._gpu_memory_utilization, **mm_opts}) | ({"reasoning_parser": "qwen3"} if enable_thinking else {})
-            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or self._enforce_eager, disable_log_stats=True, **options))
+            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or self._enforce_eager, disable_log_stats=True, **self._engine_options(cpu, thinking)))
             stack.callback(self._stop_engine)
             atexit.register(self.__exit__)
             stack.callback(atexit.unregister, self.__exit__)
             self._stack = stack.pop_all()
 
 
-class Qwen9B(VLLM):
-    supports_images: ClassVar[bool] = not current_platform.is_cpu()
-    _max_images: ClassVar[int] = 4
+class Qwen9B(_VLLM):
     repo = "RedHatAI/Qwen3.5-9B-quantized.w8a8"
     revision = "4257ccf0e5c6f87246fd96ea2e4fb16817101558"
     _max_model_len = 32768
     _max_tokens = 8192
     _max_num_seqs = 8
+    _max_images = 4
     _gpu_memory_utilization = 0.85
     _enforce_eager = True
+    _strip_think = True
 
 
-class Qwen27B(VLLM):
-    supports_images: ClassVar[bool] = not current_platform.is_cpu()
-    _max_images: ClassVar[int] = 8
+class Qwen27B(_VLLM):
     repo = "Qwen/Qwen3.8-27B"
     revision = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
     _max_model_len = 262144
     _max_tokens = 32768
+    _max_images = 8
+    _strip_think = True
 
 
-class Goedel8B(VLLM):
+class Goedel8B(_VLLM):
     repo = "Goedel-LM/Goedel-Code-Prover-8B"
     revision = "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef"
     _max_model_len = 8192
@@ -295,3 +320,4 @@ class Goedel8B(VLLM):
     _max_num_seqs = 1
     _gpu_memory_utilization = 0.88
     _enforce_eager = True
+    _strip_think = False

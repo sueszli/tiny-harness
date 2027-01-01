@@ -1,18 +1,41 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, override
+from typing import Any, ClassVar, override
 
 from tiny_harness.llms.model import HarnessWrapper, Reply
 
 
-class Antigravity(HarnessWrapper, abstract=True):
+class Antigravity(HarnessWrapper):
     binary = "agy"
+    default_model = "gemini-4-neon"
     context_window = 65536
+    _default_effort: ClassVar[str] = "low"
+    _efforts: ClassVar[tuple[str, ...]] = ("low", "medium", "high", "xhigh")
     auth_env = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "AGY_ADC_AUTH")
     _deny = json.dumps({"toolPermission": "strict", "permissions": {"deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]}})
     _steps = ("user_input", "agent_response", "finish")
     _state_spec = (".gemini/antigravity-cli", ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"), "antigravity-oauth-token")
+
+    @staticmethod
+    def _check(value: object, label: str) -> str:
+        assert isinstance(value, str), f"{label} must be a non-empty string"
+        text = value.strip()
+        assert text and not text.startswith("-") and all("!" <= c <= "~" for c in text), f"{label} is invalid"
+        return text
+
+    @staticmethod
+    def _resolve_model(model: object, reasoning_effort: object) -> tuple[str, str | None]:
+        effort = None if reasoning_effort is None else Antigravity._check(reasoning_effort, "agy reasoning_effort")
+        if model is None:
+            resolved = Antigravity._default_effort if effort is None else effort
+            return f"{Antigravity.default_model}-{resolved}", resolved
+        selected = Antigravity._check(model, "agy model")
+        suffix = next((level for level in Antigravity._efforts if selected.endswith(f"-{level}")), None)
+        if suffix is not None:
+            assert effort is None or effort == suffix, f"conflicting agy reasoning_effort {effort!r} for model {selected!r}"
+            return selected, suffix
+        return (f"{selected}-{effort}" if effort is not None else selected), effort
 
     @override
     def _state_env(self, home: Path) -> tuple[dict[str, str], list[tuple[str, tuple[str, ...], str, Path]]]:
@@ -29,7 +52,7 @@ class Antigravity(HarnessWrapper, abstract=True):
 
     @override
     def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:
-        command = [self.binary, "-p=", "--input-format", "stream-json", "--model", self.model_name, "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--settings", self._deny]
+        command = [self.binary, "-p=", "--input-format", "stream-json", "--model", self.model, "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--settings", self._deny]
         return [*command, *(["--json-schema", f"{tmp}/schema.json"] if schema is not None else [])], json.dumps({"event": "user", "message": {"content": instructions}}) + "\n"
 
     @override
@@ -52,46 +75,7 @@ class Antigravity(HarnessWrapper, abstract=True):
         assert isinstance(response, str), "antigravity failed: invalid response"
         return Reply("", response, [], {}, out.get("model")), out
 
-
-class AntigravityCarbonLow(Antigravity):
-    model_name = "gemini-4-carbon-low"
-
-
-class AntigravityCarbonMedium(Antigravity):
-    model_name = "gemini-4-carbon-medium"
-
-
-class AntigravityCarbonHigh(Antigravity):
-    model_name = "gemini-4-carbon-high"
-
-
-class AntigravityHydrogenLow(Antigravity):
-    model_name = "gemini-4-hydrogen-low"
-
-
-class AntigravityHydrogenMedium(Antigravity):
-    model_name = "gemini-4-hydrogen-medium"
-
-
-class AntigravityHydrogenHigh(Antigravity):
-    model_name = "gemini-4-hydrogen-high"
-
-
-class AntigravityHydrogenXhigh(Antigravity):
-    model_name = "gemini-4-hydrogen-xhigh"
-
-
-class AntigravityNeonLow(Antigravity):
-    model_name = "gemini-4-neon-low"
-
-
-class AntigravityNeonMedium(Antigravity):
-    model_name = "gemini-4-neon-medium"
-
-
-class AntigravityNeonHigh(Antigravity):
-    model_name = "gemini-4-neon-high"
-
-
-class AntigravityNeonXhigh(Antigravity):
-    model_name = "gemini-4-neon-xhigh"
+    @override
+    def __init__(self, *, model: str | None = None, reasoning_effort: str | None = None, timeout: float | None = None, max_output: int | None = None) -> None:
+        combined, effort = Antigravity._resolve_model(model, reasoning_effort)
+        super().__init__(model=combined, reasoning_effort=effort, timeout=timeout, max_output=max_output)

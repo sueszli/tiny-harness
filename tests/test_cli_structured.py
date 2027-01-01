@@ -14,16 +14,19 @@ import pytest
 import pytest_mock
 
 from tests.cli_guard import register_stub
-from tiny_harness.llms.antigravity import Antigravity, AntigravityNeonMedium
-from tiny_harness.llms.codex import Codex, CodexSol
+from tiny_harness.llms.antigravity import Antigravity
+from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper, Reply
-from tiny_harness.llms.pi import Pi, PiAstraLow
+from tiny_harness.llms.pi import Pi
 
 
 class _C:
     SCHEMA: ClassVar[dict[str, Any]] = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"], "additionalProperties": False}
     MSG: ClassVar[list[dict[str, Any]]] = [{"role": "user", "content": "hi"}]
     UNSET = object()
+    AGY_MODEL = "gemini-4-neon-medium"
+    CODEX_MODEL = "gpt-6.2-sol"
+    PI_MODEL = "gpt-6.3-astra"
 
     def __new__(cls) -> None:
         return None
@@ -31,8 +34,8 @@ class _C:
 
 class _CustomPi(Pi, abstract=True):
     _provider = "anthropic"
-    model_name = "custom-1"
-    context_window = PiAstraLow.context_window
+    default_model = "custom-1"
+    context_window = 1_050_000
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Any:
         return super().__new__(cls, *args, **kwargs)
@@ -57,17 +60,17 @@ def _emit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binary: str, *events:
     return _install_stub(tmp_path, monkeypatch, binary, f"print({_jsonl(*events)!r})")
 
 
-def _antigravity_events(response: str, *, model: Any = AntigravityNeonMedium.model_name, status: Any = "SUCCESS", steps: tuple[str, ...] = ("user_input", "agent_response", "finish")) -> list[dict[str, Any]]:
+def _antigravity_events(response: str, *, model: Any = _C.AGY_MODEL, status: Any = "SUCCESS", steps: tuple[str, ...] = ("user_input", "agent_response", "finish")) -> list[dict[str, Any]]:
     result = {"status": status, "response": response, "model": model, "usage": {"output_tokens": 5}}
     return [*({"event": "step_update", "step_update": {"step_type": step}} for step in steps), {"event": "result", "result": result}]
 
 
-def _codex_events(response: str, *, model: Any = CodexSol.model_name, extra: tuple[dict[str, Any], ...] = ()) -> list[dict[str, Any]]:
+def _codex_events(response: str, *, model: Any = _C.CODEX_MODEL, extra: tuple[dict[str, Any], ...] = ()) -> list[dict[str, Any]]:
     done = {"type": "turn.completed", "model": model, "usage": {"output_tokens": 5}}
     return [{"type": "thread.started"}, *extra, {"type": "item.completed", "item": {"type": "agent_message", "text": response}}, done]
 
 
-def _pi_end(response: str = '{"answer":"ok"}', *, reason: Any = "stop", model: Any = PiAstraLow.model_name, thinking: str = "", include_response_model: bool = True) -> dict[str, Any]:
+def _pi_end(response: str = '{"answer":"ok"}', *, reason: Any = "stop", model: Any = _C.PI_MODEL, thinking: str = "", include_response_model: bool = True) -> dict[str, Any]:
     blocks: list[dict[str, Any]] = [{"type": "text", "text": response}]
     if thinking:
         blocks.insert(0, {"type": "thinking", "thinking": thinking})
@@ -113,21 +116,20 @@ def _assert_launch_provider(monkeypatch: pytest.MonkeyPatch, cli: HarnessWrapper
         assert {"-p", "--no-tools", "--no-extensions", "--no-mcp", "--no-session", "--no-skills", "--no-context-files", "--no-prompt-templates"} <= set(seen["argv"])
         assert large_prompt in seen["stdin"] and json.dumps(_C.SCHEMA) in seen["stdin"]
         assert seen["argv"][seen["argv"].index("--thinking") + 1] == "low"
-        monkeypatch.setattr(cls, "_thinking", "high")
-        cli(_C.MSG, [], response_grammar=_C.SCHEMA)
+        Pi(reasoning_effort="high", timeout=10)(_C.MSG, [], response_grammar=_C.SCHEMA)
         argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
         assert argv[argv.index("--thinking") + 1] == "high"
 
 
-@pytest.mark.parametrize(("cls", "expected_model"), [(AntigravityNeonMedium, "gemini-4-neon-medium"), (CodexSol, "gpt-6.2-sol"), (PiAstraLow, "gpt-6.3-astra")])
-def test_grammar_chat_launch_invariants_and_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], expected_model: str) -> None:
+@pytest.mark.parametrize(("cls", "kwargs", "expected_model"), [(Antigravity, {"model": "gemini-4-neon", "reasoning_effort": "medium"}, "gemini-4-neon-medium"), (Codex, {"model": "gpt-6.2-sol"}, "gpt-6.2-sol"), (Pi, {}, "gpt-6.3-astra")])
+def test_grammar_chat_launch_invariants_and_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], kwargs: dict[str, Any], expected_model: str) -> None:
     record, codex_home = tmp_path / "record.json", tmp_path / "codex_home"
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     events = _launch_events(cls, json.dumps({"answer": "tool ok"}), expected_model)
     stub = f"import json, os, sys\nfrom pathlib import Path\ncwd = Path.cwd()\nschema = (cwd / 'schema.json').read_text(encoding='utf-8') if (cwd / 'schema.json').exists() else None\ninstructions = (cwd / 'instructions.md').read_text(encoding='utf-8') if (cwd / 'instructions.md').exists() else None\nhome_auth = Path(os.environ['CODEX_HOME'], 'auth.json').is_symlink() if 'CODEX_HOME' in os.environ else None\nPath({str(record)!r}).write_text(json.dumps({{'argv': sys.argv, 'cwd': str(cwd), 'stdin': sys.stdin.read(), 'schema': schema, 'instructions': instructions, 'home_auth': home_auth}}), encoding='utf-8')\nfor event in {events!r}:\n    print(json.dumps(event))\n"
     _install_stub(tmp_path, monkeypatch, cls.binary, stub)
-    cli = cls(timeout=10)
+    cli = cls(timeout=10, **kwargs)
     assert cli.model == expected_model
     large_prompt = "prompt-" + ("x" * 60_000)
     reply, err = cli([{"role": "user", "content": large_prompt}], [], response_grammar=_C.SCHEMA)
@@ -143,59 +145,59 @@ def test_grammar_chat_launch_invariants_and_metadata(tmp_path: Path, monkeypatch
 def test_pi_preserves_unicode_line_separator_in_grammar_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = _jsonl(_pi_end('{"answer":"a\u2028b"}')).replace("\\u2028", "\u2028").encode("utf-8")
     _install_stub(tmp_path, monkeypatch, "pi", f"import sys\nsys.stdout.buffer.write({raw!r} + b'\\n')")
-    reply, err = PiAstraLow(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err is None and reply.error is None and json.loads(reply.content) == {"answer": "a\u2028b"} and reply.model == PiAstraLow.model_name
+    reply, err = Pi(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and reply.error is None and json.loads(reply.content) == {"answer": "a\u2028b"} and reply.model == _C.PI_MODEL
 
 
 @pytest.mark.parametrize(("bad_payload", "expected"), [("{", "malformed"), ("not json", "malformed"), ('{"answer":"a","answer":"b"}', "malformed"), ('{"answer":NaN}', "malformed"), ('{"answer":1e500}', "malformed"), ('{"answer":1}', "schema"), ("{}", "schema"), ('{"answer":"ok","extra":1}', "schema")])
 def test_grammar_diagnostics_distinguish_malformed_from_schema_and_keep_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_payload: str, expected: Reply.Error) -> None:
-    for cls in (AntigravityNeonMedium, CodexSol, PiAstraLow):
+    for cls, expected_model in ((Antigravity, _C.AGY_MODEL), (Codex, _C.CODEX_MODEL), (Pi, _C.PI_MODEL)):
         _emit(tmp_path, monkeypatch, cls.binary, *_reply_events(cls, bad_payload))
-        reply, err = cls(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-        assert err is not None and err.startswith("error: reply violates response grammar:") and reply.error == expected and reply.model == cls.model_name
+        reply, err = cls(model=expected_model, timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+        assert err is not None and err.startswith("error: reply violates response grammar:") and reply.error == expected and reply.model == expected_model
 
 
 def test_full_schema_support_without_wrapper_restrictions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cases: list[tuple[dict[str, Any], str, str]] = [({"type": "array", "items": {"type": "integer"}, "minItems": 1}, "[1, 2]", "[]"), ({"$id": "https://example.com/node.json", "type": "object", "properties": {"kids": {"type": "array", "items": {"$ref": "#"}}}, "required": ["kids"], "additionalProperties": False}, '{"kids":[{"kids":[]}]}', '{"kids":[1]}'), ({"type": "object", "additionalProperties": False}, "{}", '{"extra":1}'), ({"$defs": {"tag": {"type": "string"}}, "type": "object", "properties": {"t": {"$ref": "#/$defs/tag"}}, "required": ["t"], "additionalProperties": False}, '{"t":"ok"}', '{"t":1}')]
     for schema, good, bad in cases:
         _emit(tmp_path, monkeypatch, "codex", *_codex_events(good))
-        reply, err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=schema)
-        assert err is None and reply.error is None and reply.content == good and reply.model == CodexSol.model_name
+        reply, err = Codex(model=_C.CODEX_MODEL, timeout=5)(_C.MSG, [], response_grammar=schema)
+        assert err is None and reply.error is None and reply.content == good and reply.model == _C.CODEX_MODEL
         _emit(tmp_path, monkeypatch, "codex", *_codex_events(bad))
-        bad_reply, bad_err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=schema)
-        assert bad_err is not None and bad_reply.error == "schema" and bad_reply.model == CodexSol.model_name
+        bad_reply, bad_err = Codex(model=_C.CODEX_MODEL, timeout=5)(_C.MSG, [], response_grammar=schema)
+        assert bad_err is not None and bad_reply.error == "schema" and bad_reply.model == _C.CODEX_MODEL
 
     for ref_schema in ({"$ref": "#/$defs/missing"}, {"$ref": "https://example.com/s.json"}, {"$defs": {"loop": {"$ref": "#/$defs/loop"}}, "$ref": "#/$defs/loop"}):
         _emit(tmp_path, monkeypatch, "codex", *_codex_events('{"a":1}'))
-        reply, err = CodexSol(_C.MSG, response_grammar=ref_schema, timeout=5)
+        reply, err = Codex(_C.MSG, response_grammar=ref_schema, model=_C.CODEX_MODEL, timeout=5)
         assert err is not None and reply.error == "schema"
 
 
 def test_tool_use_is_rejected_for_antigravity_codex_and_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = '{"answer":"ok"}'
     _emit(tmp_path, monkeypatch, "agy", *_antigravity_events(payload, steps=("user_input", "run_command", "finish")))
-    reply, err = AntigravityNeonMedium(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    reply, err = Antigravity(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     for event_type in ("item.started", "item.updated", "item.completed"):
         events = _codex_events(payload, extra=({"type": event_type, "item": {"type": "command_execution"}},))
         _emit(tmp_path, monkeypatch, "codex", *events)
-        reply, err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+        reply, err = Codex(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
         assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     valid = _pi_end(payload)
-    for bad in ([{"type": "tool_execution_start"}, valid], [{"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start"}}, valid], [_pi_end(payload, reason="toolUse")], [{"type": "message_end", "message": {"role": "assistant", "provider": "openai", "model": PiAstraLow.model_name, "stopReason": "stop", "content": [{"type": "toolCall"}]}}, valid], [{"type": "message_end", "message": {"role": "toolResult"}}, valid]):
+    for bad in ([{"type": "tool_execution_start"}, valid], [{"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start"}}, valid], [_pi_end(payload, reason="toolUse")], [{"type": "message_end", "message": {"role": "assistant", "provider": "openai", "model": _C.PI_MODEL, "stopReason": "stop", "content": [{"type": "toolCall"}]}}, valid], [{"type": "message_end", "message": {"role": "toolResult"}}, valid]):
         _emit(tmp_path, monkeypatch, "pi", *bad)
-        reply, err = PiAstraLow(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+        reply, err = Pi(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
         assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     nested = b'{"a":' * 500 + b"{}" + b"}" * 500 + b"\n"
     _install_stub(tmp_path, monkeypatch, "pi", f"import sys\nsys.stdout.buffer.write({nested!r})")
-    reply, err = PiAstraLow(timeout=5)(_C.MSG, [], response_grammar={"type": "object"})
+    reply, err = Pi(timeout=5)(_C.MSG, [], response_grammar={"type": "object"})
     assert err is not None and reply.model is None and reply.error is None
     nested_tool = b'{"a":' * 500 + b'{"type":"toolCall"}' + b"}" * 500 + b"\n"
     _install_stub(tmp_path, monkeypatch, "pi", f"import sys\nsys.stdout.buffer.write({nested_tool!r})")
-    tool_reply, tool_err = PiAstraLow(timeout=5)(_C.MSG, [], response_grammar={"type": "object"})
+    tool_reply, tool_err = Pi(timeout=5)(_C.MSG, [], response_grammar={"type": "object"})
     assert tool_err is not None and "used its own tools" in tool_err and tool_reply.model is None
 
 
@@ -203,7 +205,7 @@ def test_protocol_and_failure_errors_have_no_model(tmp_path: Path, monkeypatch: 
     payload = '{"answer":"ok"}'
     pi_missing_reason = _pi_end(payload)
     del pi_missing_reason["message"]["stopReason"]
-    cases: list[tuple[type[HarnessWrapper], str, int]] = [(AntigravityNeonMedium, "", 0), (AntigravityNeonMedium, "{bad\n", 0), (AntigravityNeonMedium, '{"event":"result","event":"result"}\n', 0), (AntigravityNeonMedium, _jsonl(*_antigravity_events(payload), {"event": "result", "result": {"status": "SUCCESS", "model": AntigravityNeonMedium.model_name, "response": payload}}), 0), (AntigravityNeonMedium, _jsonl({"event": "result", "result": {"model": AntigravityNeonMedium.model_name, "response": payload}}), 0), (AntigravityNeonMedium, _jsonl(*_antigravity_events(payload, status=123)), 0), (AntigravityNeonMedium, _jsonl(*_antigravity_events(payload, status="ERROR")), 0), (AntigravityNeonMedium, _jsonl(*_antigravity_events(payload)), 1), (CodexSol, "", 0), (CodexSol, _jsonl({"type": "item.completed", "item": {"type": "agent_message", "text": payload}}), 0), (CodexSol, _jsonl(*_codex_events(payload), {"type": "turn.completed", "model": CodexSol.model_name}), 0), (CodexSol, _jsonl({"type": "turn.completed", "model": CodexSol.model_name}, {"type": "item.completed", "item": {"type": "agent_message", "text": payload}}), 0), (CodexSol, _jsonl(*_codex_events(payload, extra=({"type": "turn.failed", "error": {"message": "quota"}},))), 0), (CodexSol, _jsonl(*_codex_events(payload)), 1), (PiAstraLow, "", 0), (PiAstraLow, '{"type":"message_end","type":"message_end"}\n', 0), (PiAstraLow, _jsonl({"type": "agent_end", "messages": []}), 0), (PiAstraLow, _jsonl(pi_missing_reason), 0), (PiAstraLow, _jsonl(_pi_end(payload, reason=None)), 0), (PiAstraLow, _jsonl(_pi_end(payload, reason=123)), 0), (PiAstraLow, _jsonl(_pi_end(payload), _pi_end(payload, reason="error")), 0), (PiAstraLow, _jsonl(_pi_end(payload)), 1)]
+    cases: list[tuple[type[HarnessWrapper], str, int]] = [(Antigravity, "", 0), (Antigravity, "{bad\n", 0), (Antigravity, '{"event":"result","event":"result"}\n', 0), (Antigravity, _jsonl(*_antigravity_events(payload), {"event": "result", "result": {"status": "SUCCESS", "model": _C.AGY_MODEL, "response": payload}}), 0), (Antigravity, _jsonl({"event": "result", "result": {"model": _C.AGY_MODEL, "response": payload}}), 0), (Antigravity, _jsonl(*_antigravity_events(payload, status=123)), 0), (Antigravity, _jsonl(*_antigravity_events(payload, status="ERROR")), 0), (Antigravity, _jsonl(*_antigravity_events(payload)), 1), (Codex, "", 0), (Codex, _jsonl({"type": "item.completed", "item": {"type": "agent_message", "text": payload}}), 0), (Codex, _jsonl(*_codex_events(payload), {"type": "turn.completed", "model": _C.CODEX_MODEL}), 0), (Codex, _jsonl({"type": "turn.completed", "model": _C.CODEX_MODEL}, {"type": "item.completed", "item": {"type": "agent_message", "text": payload}}), 0), (Codex, _jsonl(*_codex_events(payload, extra=({"type": "turn.failed", "error": {"message": "quota"}},))), 0), (Codex, _jsonl(*_codex_events(payload)), 1), (Pi, "", 0), (Pi, '{"type":"message_end","type":"message_end"}\n', 0), (Pi, _jsonl({"type": "agent_end", "messages": []}), 0), (Pi, _jsonl(pi_missing_reason), 0), (Pi, _jsonl(_pi_end(payload, reason=None)), 0), (Pi, _jsonl(_pi_end(payload, reason=123)), 0), (Pi, _jsonl(_pi_end(payload), _pi_end(payload, reason="error")), 0), (Pi, _jsonl(_pi_end(payload)), 1)]
     for cls, raw, code in cases:
         _install_stub(tmp_path, monkeypatch, cls.binary, f"import sys\nsys.stdout.write({raw!r})\nsys.exit({code})")
         reply, err = cls(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
@@ -211,19 +213,19 @@ def test_protocol_and_failure_errors_have_no_model(tmp_path: Path, monkeypatch: 
 
     done = _codex_events(payload)[-1]
     _emit(tmp_path, monkeypatch, "codex", done)
-    missing_reply, missing_err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert missing_err is not None and missing_reply.error == "malformed" and missing_reply.model == CodexSol.model_name
+    missing_reply, missing_err = Codex(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert missing_err is not None and missing_reply.error == "malformed" and missing_reply.model == _C.CODEX_MODEL
 
 
 def test_timeout_sigint_and_process_group_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for script in ("import time\ntime.sleep(10)", "import subprocess\nsubprocess.Popen(['sh', '-c', 'sleep 60'])\nimport time\ntime.sleep(10)", "import os, sys, time\nsys.stdout.close()\nos.close(1)\ntime.sleep(10)"):
         _install_stub(tmp_path, monkeypatch, "agy", script)
         start = time.monotonic()
-        reply, err = AntigravityNeonMedium(timeout=0.2)(_C.MSG, [], response_grammar=_C.SCHEMA)
+        reply, err = Antigravity(timeout=0.2)(_C.MSG, [], response_grammar=_C.SCHEMA)
         assert err is not None and "timed out" in err and reply.model is None and reply.error is None and time.monotonic() - start < 3
 
     _install_stub(tmp_path, monkeypatch, "agy", "import subprocess, time\nsubprocess.Popen(['sh', '-c', 'sleep 60'])\ntime.sleep(10)")
-    cli = AntigravityNeonMedium(timeout=10)
+    cli = Antigravity(timeout=10)
     start = time.monotonic()
     timer = threading.Timer(0.3, signal.pthread_kill, [threading.main_thread().ident, signal.SIGINT])
     timer.start()
@@ -255,8 +257,8 @@ def test_orphaned_child_and_kill_group_order_on_clean_exit(tmp_path: Path, monke
     real_killpg, real_wait = os.killpg, subprocess.Popen.wait
     monkeypatch.setattr(os, "killpg", lambda pgid, sig: _track_killpg(real_killpg, order.append, pgid, sig))
     monkeypatch.setattr(subprocess.Popen, "wait", lambda self, timeout=None: _track_wait(real_wait, order.append, self, timeout))
-    reply, err = AntigravityNeonMedium(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err is None and reply.model == AntigravityNeonMedium.model_name and not Path(marker.read_text()).exists()
+    reply, err = Antigravity(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and reply.model == _C.AGY_MODEL and not Path(marker.read_text()).exists()
     assert order[0][0] == "killpg" and all(kind != "killpg" for kind, _ in order[1:]) and order[0][1] == order[1][1]
     child_pid = int(pid_file.read_text())
     deadline = time.monotonic() + 1.0
@@ -282,14 +284,14 @@ def test_drain_exited_leader_near_deadline_and_detached_child_timeout(tmp_path: 
     real_wait = subprocess.Popen.wait
     with monkeypatch.context() as cleanup:
         cleanup.setattr(subprocess.Popen, "wait", lambda process, timeout=None: _slow_wait(real_wait, process, timeout))
-        reply, err = AntigravityNeonMedium(timeout=0.5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err is None and json.loads(reply.content) == {"answer": "ok"} and reply.model == AntigravityNeonMedium.model_name
+        reply, err = Antigravity(timeout=0.5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "ok"} and reply.model == _C.AGY_MODEL
     pid_file = tmp_path / "detached.pid"
     valid, trailing = json.dumps(_pi_end('{"answer":"ok"}')), '{"type":"tool_execution_start","toolName":"bash"}'
     script = f"import subprocess, sys\nfrom pathlib import Path\nchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], start_new_session=True, stdin=subprocess.DEVNULL)\nPath({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\nsys.stdout.write({valid!r} + '\\n' + {trailing!r})\nsys.stdout.flush()"
     _install_stub(tmp_path, monkeypatch, "pi", script)
     try:
-        t_reply, t_err = PiAstraLow(timeout=0.2)(_C.MSG, [], response_grammar=_C.SCHEMA)
+        t_reply, t_err = Pi(timeout=0.2)(_C.MSG, [], response_grammar=_C.SCHEMA)
     finally:
         with suppress(FileNotFoundError, ProcessLookupError, ValueError):
             os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
@@ -299,41 +301,41 @@ def test_drain_exited_leader_near_deadline_and_detached_child_timeout(tmp_path: 
 def test_output_bounding_for_antigravity_and_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     line = json.dumps(_antigravity_events('{"answer":"ok"}')[-1]) + "\n"
     _install_stub(tmp_path, monkeypatch, "agy", f"import sys\nsys.stdout.write({line!r})")
-    ok_reply, ok_err = AntigravityNeonMedium(timeout=5, max_output=len(line.encode()))(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert ok_err is None and ok_reply.model == AntigravityNeonMedium.model_name
-    over_reply, over_err = AntigravityNeonMedium(timeout=5, max_output=len(line.encode()) - 1)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    ok_reply, ok_err = Antigravity(timeout=5, max_output=len(line.encode()))(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert ok_err is None and ok_reply.model == _C.AGY_MODEL
+    over_reply, over_err = Antigravity(timeout=5, max_output=len(line.encode()) - 1)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert over_err is not None and over_reply.error == "length" and over_reply.model is None
 
     _install_stub(tmp_path, monkeypatch, "codex", "import sys\ntry:\n    while True:\n        sys.stdout.write('x' * 4096)\nexcept BrokenPipeError:\n    pass")
     start = time.monotonic()
-    flood_reply, flood_err = CodexSol(timeout=5, max_output=256)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    flood_reply, flood_err = Codex(timeout=5, max_output=256)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert flood_err is not None and flood_reply.error == "length" and flood_reply.model is None and time.monotonic() - start < 3
 
     marker = tmp_path / "root.txt"
     _install_stub(tmp_path, monkeypatch, "agy", f"import sys\nfrom pathlib import Path\nPath({str(marker)!r}).write_text(str(Path.cwd().parent))\nwhile True:\n    sys.stderr.write('e' * 1024)\n    sys.stderr.flush()")
     start = time.monotonic()
-    err_reply, err_msg = AntigravityNeonMedium(timeout=5, max_output=4096)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    err_reply, err_msg = Antigravity(timeout=5, max_output=4096)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert err_msg is not None and err_reply.error == "length" and err_reply.model is None and time.monotonic() - start < 3 and not Path(marker.read_text()).exists()
 
 
 def test_pi_echo_budget_and_streaming_filter_regression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: pytest_mock.MockerFixture) -> None:
     _emit(tmp_path, monkeypatch, "pi", _pi_end(json.dumps({"answer": "a" * 4096})))
-    over, over_err = PiAstraLow(timeout=5, max_output=64)([{"role": "user", "content": "p" * 4096}], [], response_grammar=_C.SCHEMA)
+    over, over_err = Pi(timeout=5, max_output=64)([{"role": "user", "content": "p" * 4096}], [], response_grammar=_C.SCHEMA)
     assert over_err is not None and over.error == "length" and over.model is None
     small_final = _pi_end('{"answer":"ok"}')
     echo_script = f"import json, sys\nprompt = sys.stdin.read()\nuser_msg = {{'role': 'user', 'content': [{{'type': 'text', 'text': prompt}}]}}\nfinal = {small_final!r}\nfor event in ({{'type': 'message_start', 'message': user_msg}}, {{'type': 'message_end', 'message': user_msg}}, final, {{'type': 'turn_end', 'message': final['message']}}, {{'type': 'agent_end', 'messages': [user_msg, final['message']]}}):\n    print(json.dumps(event))\n"
     _install_stub(tmp_path, monkeypatch, "pi", echo_script)
-    pi = PiAstraLow(timeout=5, max_output=512)
+    pi = Pi(timeout=5, max_output=512)
     events = mocker.spy(HarnessWrapper, "_cli_events")
     ok_reply, ok_err = pi([{"role": "user", "content": "p" * 8192}], [], response_grammar=_C.SCHEMA)
-    assert ok_err is None and ok_reply.error is None and json.loads(ok_reply.content) == {"answer": "ok"} and ok_reply.model == PiAstraLow.model_name
+    assert ok_err is None and ok_reply.error is None and json.loads(ok_reply.content) == {"answer": "ok"} and ok_reply.model == _C.PI_MODEL
     events.assert_called_once_with(json.dumps(small_final) + "\n")
     _emit(tmp_path, monkeypatch, "pi", {"type": "message_update", "message": {"text": "y" * 4000}}, small_final)
-    upd_reply, upd_err = PiAstraLow(timeout=5, max_output=64)([{"role": "user", "content": "p" * 4096}], [], response_grammar=_C.SCHEMA)
+    upd_reply, upd_err = Pi(timeout=5, max_output=64)([{"role": "user", "content": "p" * 4096}], [], response_grammar=_C.SCHEMA)
     assert upd_err is not None and upd_reply.error == "length" and upd_reply.model is None
     for flood_script in ("import sys\ntry:\n    while True:\n        sys.stdout.write('x' * 4096)\nexcept BrokenPipeError:\n    pass", "import json, sys\nline = json.dumps({'type': 'message_update', 'message': {'text': 'x' * 200}}) + '\\n'\ntry:\n    while True:\n        sys.stdout.write(line)\nexcept BrokenPipeError:\n    pass"):
         _install_stub(tmp_path, monkeypatch, "pi", flood_script)
-        pi = PiAstraLow(timeout=5, max_output=512)
+        pi = Pi(timeout=5, max_output=512)
         monkeypatch.setattr(pi, "_input_limit", 1024)
         start = time.monotonic()
         flood_reply, flood_err = pi(_C.MSG, [], response_grammar=_C.SCHEMA)
@@ -344,7 +346,7 @@ def test_pi_echo_budget_and_streaming_filter_regression(tmp_path: Path, monkeypa
 def test_pi_stream_budget_is_prompt_independent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int) -> None:
     update = {"type": "message_update", "message": {"text": "x" * 256}}
     _emit(tmp_path, monkeypatch, "pi", *[update] * 32, _pi_end())
-    pi = PiAstraLow(timeout=5, max_output=512)
+    pi = Pi(timeout=5, max_output=512)
     monkeypatch.setattr(pi, "_input_limit", 4096)
     reply, err = pi([{"role": "user", "content": "p" * size}], [], response_grammar=_C.SCHEMA)
     assert err is not None and reply.error == "length"
@@ -355,25 +357,25 @@ def test_pi_streaming_updates_length_stop_and_input_limit_override(tmp_path: Pat
     updates = [{"type": "message_update", "message": {"text": "x" * 200}} for _ in range(12)]
     final_len = len(_jsonl(final).encode()) + 1
     _emit(tmp_path, monkeypatch, "pi", *updates, final)
-    reply, err = PiAstraLow(timeout=5, max_output=final_len + 32)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err is None and reply.model == PiAstraLow.model_name
+    reply, err = Pi(timeout=5, max_output=final_len + 32)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and reply.model == _C.PI_MODEL
 
     for bad in ({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start"}}, {"type": "agent_end", "messages": [{"role": "user", "content": "p" * 2000}, {"role": "toolResult"}]}):
         _emit(tmp_path, monkeypatch, "pi", bad, final)
-        bad_reply, bad_err = PiAstraLow(timeout=5, max_output=512)([{"role": "user", "content": "p" * 2000}], [], response_grammar=_C.SCHEMA)
+        bad_reply, bad_err = Pi(timeout=5, max_output=512)([{"role": "user", "content": "p" * 2000}], [], response_grammar=_C.SCHEMA)
         assert bad_err is not None and "used its own tools" in bad_err and bad_reply.model is None
 
     big = "x" * 3000
     big_end = _pi_end(json.dumps({"answer": big}))
     _emit(tmp_path, monkeypatch, "pi", big_end)
-    pi = PiAstraLow(timeout=5, max_output=4096)
+    pi = Pi(timeout=5, max_output=4096)
     monkeypatch.setattr(pi, "_input_limit", 1024)
     big_reply, big_err = pi(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert big_err is None and json.loads(big_reply.content) == {"answer": big}
 
-    for event, expected_model in ((_pi_end("", reason="length"), PiAstraLow.model_name), (_pi_end("", reason="length", include_response_model=False), None)):
+    for event, expected_model in ((_pi_end("", reason="length"), _C.PI_MODEL), (_pi_end("", reason="length", include_response_model=False), None)):
         _emit(tmp_path, monkeypatch, "pi", event)
-        len_reply, len_err = PiAstraLow(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+        len_reply, len_err = Pi(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
         assert len_err == "error: reply cut off. think less" and len_reply.error == "length" and len_reply.model == expected_model
 
 
@@ -391,21 +393,21 @@ def _seed_isolation_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_re
     return auth_file
 
 
-@pytest.mark.parametrize(("cls", "state_vars", "auth_rel"), [(AntigravityNeonMedium, ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"), ".gemini/antigravity-cli/antigravity-oauth-token"), (CodexSol, ("CODEX_HOME",), ".codex/auth.json"), (PiAstraLow, ("PI_CODING_AGENT_DIR",), ".pi/agent/auth.json")])
-def test_grammar_chat_applies_cli_isolation_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], state_vars: tuple[str, ...], auth_rel: str) -> None:
+@pytest.mark.parametrize(("cls", "expected_model", "state_vars", "auth_rel"), [(Antigravity, _C.AGY_MODEL, ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"), ".gemini/antigravity-cli/antigravity-oauth-token"), (Codex, _C.CODEX_MODEL, ("CODEX_HOME",), ".codex/auth.json"), (Pi, _C.PI_MODEL, ("PI_CODING_AGENT_DIR",), ".pi/agent/auth.json")])
+def test_grammar_chat_applies_cli_isolation_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], expected_model: str, state_vars: tuple[str, ...], auth_rel: str) -> None:
     auth_file = _seed_isolation_env(tmp_path, monkeypatch, auth_rel)
     record, events = tmp_path / "iso.json", _reply_events(cls, '{"answer":"ok"}')
     stub = f"import json, os\nfrom pathlib import Path\nhome = Path(os.environ['HOME'])\nfound = {{str(p.relative_to(home)): os.readlink(p) if p.is_symlink() else 'regular' for p in home.rglob('*') if p.is_symlink() or p.is_file()}}\nPath({str(record)!r}).write_text(json.dumps({{'cwd': os.getcwd(), 'env': dict(os.environ), 'found': found}}), encoding='utf-8')\nfor event in {events!r}:\n    print(json.dumps(event))\n"
     _install_stub(tmp_path, monkeypatch, cls.binary, stub)
-    reply, err = cls(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err is None and reply.model == cls.model_name
+    reply, err = cls(model=expected_model, timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and reply.model == expected_model
     seen = json.loads(record.read_text(encoding="utf-8"))
     cwd, env = Path(seen["cwd"]), seen["env"]
     home, tmpdir = Path(env["HOME"]), Path(env["TMPDIR"])
     assert not home.is_relative_to(cwd) and not tmpdir.is_relative_to(cwd) and all(not Path(env[var]).is_relative_to(cwd) for var in state_vars)
     assert not any(p.exists() for p in (cwd, home, tmpdir, cwd.parent)) and not ({"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GIT_DIR"} & set(env))
     assert env["GIT_CEILING_DIRECTORIES"] == str(cwd.parent) and env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
-    generated = {".pi/agent/models.json": "regular"} if cls is PiAstraLow else {}
+    generated = {".pi/agent/models.json": "regular"} if cls is Pi else {}
     assert seen["found"] == {**generated, auth_rel: str(auth_file)}
 
 
@@ -413,11 +415,11 @@ def test_cli_init_guards_missing_binary_and_pi_subclass_provider(tmp_path: Path,
     stub = _emit(tmp_path, monkeypatch, "agy", *_antigravity_events('{"answer":"ok"}'))
     for bad_timeout in (0, -1, True, float("nan"), float("inf")):
         with pytest.raises(AssertionError, match="invalid timeout"):
-            AntigravityNeonMedium(timeout=bad_timeout)
+            Antigravity(timeout=bad_timeout)
     for bad_limit in (0, -5, True):
         with pytest.raises(AssertionError, match="invalid output limit"):
-            AntigravityNeonMedium(max_output=bad_limit)
-    cli = AntigravityNeonMedium(timeout=5)
+            Antigravity(max_output=bad_limit)
+    cli = Antigravity(timeout=5)
     stub.unlink()
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     missing_reply, missing_err = cli(_C.MSG, [], response_grammar=_C.SCHEMA)
@@ -436,7 +438,7 @@ def test_invalid_cli_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, usag
     else:
         events[-1]["usage"] = usage
     _emit(tmp_path, monkeypatch, "codex", *events)
-    reply, err = CodexSol()(_C.MSG, [], response_grammar=_C.SCHEMA)
+    reply, err = Codex()(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert err and reply.usage["completion_tokens"] == 0
 
 
@@ -448,8 +450,8 @@ def test_pi_length_without_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     else:
         event["message"]["usage"] = usage
     _emit(tmp_path, monkeypatch, "pi", event)
-    reply, err = PiAstraLow()(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err and reply.error == "length" and reply.model == PiAstraLow.model_name
+    reply, err = Pi()(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err and reply.error == "length" and reply.model == _C.PI_MODEL
     assert reply.content == "partial" and reply.usage["completion_tokens"] == 0
 
 
@@ -458,7 +460,7 @@ def test_pi_malformed_length_content(tmp_path: Path, monkeypatch: pytest.MonkeyP
     event = _pi_end(reason="length")
     event["message"]["content"] = content
     _emit(tmp_path, monkeypatch, "pi", event)
-    _, error = PiAstraLow()(_C.MSG, [])
+    _, error = Pi()(_C.MSG, [])
     assert error and "invalid message content" in error
 
 
@@ -466,11 +468,11 @@ def test_pi_length_preserves_partial_reply_and_usage_after_retry(tmp_path: Path,
     retry = _pi_end("", reason="error", model="stale-model")
     cut = _pi_end('{"answer":"part', reason="length", thinking="plan")
     _emit(tmp_path, monkeypatch, "pi", retry, cut)
-    parsed, error = PiAstraLow()(_C.MSG, [])
+    parsed, error = Pi()(_C.MSG, [])
     assert error == "error: reply cut off. think less"
-    assert parsed == Reply("plan", '{"answer":"part', [], {"completion_tokens": 5, "prompt_tokens": parsed.usage["prompt_tokens"]}, PiAstraLow.model_name, "length")
-    reply, err = PiAstraLow(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-    assert err == "error: reply cut off. think less" and reply.error == "length" and reply.model == PiAstraLow.model_name
+    assert parsed == Reply("plan", '{"answer":"part', [], {"completion_tokens": 5, "prompt_tokens": parsed.usage["prompt_tokens"]}, _C.PI_MODEL, "length")
+    reply, err = Pi(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err == "error: reply cut off. think less" and reply.error == "length" and reply.model == _C.PI_MODEL
     assert reply.reasoning == "plan" and reply.content == '{"answer":"part' and reply.usage["completion_tokens"] == 5 and reply.usage["prompt_tokens"] > 0
 
 
@@ -485,5 +487,5 @@ def test_cli_rejects_late_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     _emit(tmp_path, monkeypatch, "agy", _antigravity_events('{"answer":"ok"}')[-1])
     waitid, clock = os.waitid, time.monotonic
     monkeypatch.setattr(os, "waitid", lambda *args: _delayed_waitid(waitid, clock, monkeypatch, *args))
-    reply, error = AntigravityNeonMedium(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    reply, error = Antigravity(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert error and "timed out" in error and not reply.content
