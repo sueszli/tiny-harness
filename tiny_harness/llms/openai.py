@@ -14,7 +14,7 @@ from tiny_harness.llms.model import Model, Reply
 
 
 class Openai(Model):
-    supports_images: ClassVar[bool] = True
+    supports_images: bool = True
     _image_tokens: ClassVar[int] = 2000
     _max_images: ClassVar[int] = 16
     _max_image_bytes: ClassVar[int] = 20 << 20

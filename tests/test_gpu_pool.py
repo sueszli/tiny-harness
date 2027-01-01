@@ -16,7 +16,7 @@ from transformers import AutoTokenizer
 
 from tiny_harness.llms import vllm
 from tiny_harness.llms.model import Model
-from tiny_harness.llms.vllm import VLLM, Goedel8B, Qwen9B, Qwen27B
+from tiny_harness.llms.vllm import VLLM
 from tiny_harness.tools.tool import discover_tools
 
 
@@ -67,7 +67,7 @@ def test_vllm_discovery_and_package_layout() -> None:
     assert importlib.util.find_spec("tiny_harness.llms.pool") is None
     models = Model.discover_models()
     assert not hasattr(Model, "Choice")
-    assert models["qwen9b"] is Qwen9B and models["qwen27b"] is Qwen27B and models["goedel8b"] is Goedel8B
+    assert models["vllm"] is VLLM and not ({"qwen9b", "qwen27b", "goedel8b"} & set(models))
     assert "model-pool" not in models and "qwen-pool" not in models
     assert discover_tools()
     assert hasattr(Model, "__enter__") and hasattr(Model, "__exit__") and hasattr(Model, "__call__")
@@ -81,8 +81,13 @@ def test_vllm_discovery_and_package_layout() -> None:
         assert "tiny_harness.llms" in packages and "tiny_harness.llms.local" not in packages
 
 
-@pytest.mark.parametrize(("model_cls", "env_pool", "kwargs", "expected_dp", "expected_seqs", "expected_prompt_tokens"), [(Qwen9B, None, {}, 1, 8, 24576), (Qwen27B, None, {}, 1, None, 229376), (Goedel8B, None, {}, 1, 1, 4096), (Qwen9B, None, {"max_tokens": 28672, "max_num_seqs": 4}, 1, 4, 4096), (Qwen9B, "1", {}, 1, 8, 24576), (Qwen27B, "1", {}, 1, None, 229376), (Goedel8B, "1", {}, 1, 1, 4096), (Qwen9B, "2", {}, 2, 2, 24576), (Qwen27B, "2", {}, 2, 2, 229376), (Goedel8B, "2", {}, 2, 1, 4096), (Qwen9B, "2", {"max_tokens": 28672}, 2, 2, 4096), (Qwen9B, "2", {"max_num_seqs": 1}, 2, 1, 24576), (Qwen9B, "2", {"max_num_seqs": 8}, 2, 2, 24576), (Qwen9B, "4", {}, 4, 2, 24576), (Qwen27B, "4", {"max_tokens": 65536}, 4, 2, 196608)])
-def test_vllm_dp_size_and_max_num_seqs_cap_for_local_and_pooled(monkeypatch: pytest.MonkeyPatch, model_cls: type[VLLM], env_pool: str | None, kwargs: dict[str, int], expected_dp: int, expected_seqs: int | None, expected_prompt_tokens: int) -> None:
+def _expected_pin(model_id: str) -> tuple[str, str, float, bool]:
+    pins = {"qwen9b": ("RedHatAI/Qwen3.5-9B-quantized.w8a8", "4257ccf0e5c6f87246fd96ea2e4fb16817101558", 0.85, True), "qwen27b": ("Qwen/Qwen3.8-27B", "37561816e66b5b9153b1b64c10968c18c1e6f4a0", 0.92, False), "goedel8b": ("Goedel-LM/Goedel-Code-Prover-8B", "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef", 0.88, True)}
+    return pins[model_id] if model_id in pins else next(pin for pin in pins.values() if pin[0] == model_id)
+
+
+@pytest.mark.parametrize(("model_id", "env_pool", "kwargs", "expected_dp", "expected_seqs", "expected_prompt_tokens"), [("qwen9b", None, {}, 1, 8, 24576), ("RedHatAI/Qwen3.5-9B-quantized.w8a8", None, {}, 1, 8, 24576), ("qwen27b", None, {}, 1, None, 229376), ("Qwen/Qwen3.8-27B", None, {}, 1, None, 229376), ("goedel8b", None, {}, 1, 1, 4096), ("Goedel-LM/Goedel-Code-Prover-8B", None, {}, 1, 1, 4096), ("qwen9b", None, {"max_tokens": 28672, "max_num_seqs": 4}, 1, 4, 4096), ("qwen9b", "1", {}, 1, 8, 24576), ("qwen27b", "1", {}, 1, None, 229376), ("goedel8b", "1", {}, 1, 1, 4096), ("qwen9b", "2", {}, 2, 2, 24576), ("qwen27b", "2", {}, 2, 2, 229376), ("goedel8b", "2", {}, 2, 1, 4096), ("qwen9b", "2", {"max_tokens": 28672}, 2, 2, 4096), ("qwen9b", "2", {"max_num_seqs": 1}, 2, 1, 24576), ("qwen9b", "2", {"max_num_seqs": 8}, 2, 2, 24576), ("qwen9b", "4", {}, 4, 2, 24576), ("qwen27b", "4", {"max_tokens": 65536}, 4, 2, 196608)])
+def test_vllm_dp_size_and_max_num_seqs_cap_for_local_and_pooled(monkeypatch: pytest.MonkeyPatch, model_id: str, env_pool: str | None, kwargs: dict[str, int], expected_dp: int, expected_seqs: int | None, expected_prompt_tokens: int) -> None:
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
     monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: False)
     if env_pool is None:
@@ -90,24 +95,25 @@ def test_vllm_dp_size_and_max_num_seqs_cap_for_local_and_pooled(monkeypatch: pyt
     else:
         monkeypatch.setenv("TINY_HARNESS_GPU_POOL", env_pool)
     stub = _stub_engine(monkeypatch)
-    with model_cls(**kwargs) as model:
-        assert isinstance(model, model_cls) and model.max_prompt_tokens == expected_prompt_tokens
+    repo, revision, gpu_mem, eager = _expected_pin(model_id)
+    with VLLM(model=model_id, **kwargs) as model:
+        assert isinstance(model, VLLM) and model.max_prompt_tokens == expected_prompt_tokens
         [args] = stub.args
-        assert (args.model, args.revision, args.data_parallel_size, args.max_num_seqs, args.seed, args.disable_log_stats) == (model_cls.repo, model_cls.revision, expected_dp, expected_seqs, 41, True)
-        assert (args.gpu_memory_utilization, args.enforce_eager) == {Qwen9B: (0.85, True), Qwen27B: (0.92, False), Goedel8B: (0.88, True)}[model_cls]
+        assert (args.model, args.revision, args.data_parallel_size, args.max_num_seqs, args.seed, args.disable_log_stats) == (repo, revision, expected_dp, expected_seqs, 41, True)
+        assert (args.gpu_memory_utilization, args.enforce_eager) == (gpu_mem, eager)
 
 
-@pytest.mark.parametrize("model_cls", [Qwen9B, Qwen27B, Goedel8B])
-def test_cpu_models(monkeypatch: pytest.MonkeyPatch, model_cls: type[VLLM]) -> None:
+@pytest.mark.parametrize(("model_id", "repo", "revision"), [("qwen9b", "RedHatAI/Qwen3.5-9B-quantized.w8a8", "4257ccf0e5c6f87246fd96ea2e4fb16817101558"), ("qwen27b", "Qwen/Qwen3.8-27B", "37561816e66b5b9153b1b64c10968c18c1e6f4a0"), ("goedel8b", "Goedel-LM/Goedel-Code-Prover-8B", "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef")])
+def test_cpu_models(monkeypatch: pytest.MonkeyPatch, model_id: str, repo: str, revision: str) -> None:
     stub = _stub_engine(monkeypatch)
     monkeypatch.setenv("TINY_HARNESS_GPU_POOL", "4")
     monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: True)
-    bad_cls: Any = model_cls
+    bad_cls: Any = VLLM
     with pytest.raises(TypeError):
-        bad_cls(backend="cpu")
-    with model_cls() as model:
+        bad_cls(model=model_id, backend="cpu")
+    with VLLM(model=model_id) as model:
         [args] = stub.args
-        assert (args.model, args.revision) == (model_cls.repo, model_cls.revision)
+        assert (args.model, args.revision) == (repo, revision)
         assert (args.data_parallel_size, args.max_num_seqs, args.max_model_len, model.max_prompt_tokens) == (1, 1, 8192, 6144)
         assert args.language_model_only and args.enforce_eager and not vars(args).get("enable_sleep_mode")
         assert args.dtype == "bfloat16" and args.kv_cache_memory_bytes == 2 * 1024**3
@@ -116,7 +122,7 @@ def test_cpu_models(monkeypatch: pytest.MonkeyPatch, model_cls: type[VLLM]) -> N
 def test_cpu_limits_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     stub = _stub_engine(monkeypatch)
     monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: True)
-    with Qwen9B(max_tokens=512, max_model_len=4096) as model:
+    with VLLM(model="qwen9b", max_tokens=512, max_model_len=4096) as model:
         assert model.max_prompt_tokens == 3584
         assert stub.args[0].language_model_only and not stub.events
     assert model.closed and stub.events == ["RedHatAI:shutdown:True"]
@@ -129,24 +135,35 @@ def test_vllm_rejects_invalid_gpu_pool_env_and_bool_limits_before_engine_start(m
     monkeypatch.setattr(vllm.AsyncLLM, "from_engine_args", lambda _args: pytest.fail("started engine"))
     monkeypatch.setenv("TINY_HARNESS_GPU_POOL", bad_pool)
     with pytest.raises(AssertionError, match="invalid TINY_HARNESS_GPU_POOL"):
-        Qwen9B()
+        VLLM()
     monkeypatch.setenv("TINY_HARNESS_GPU_POOL", "2")
-    for bad_kwargs in ({"max_tokens": True}, {"max_model_len": True}, {"max_num_seqs": True}, {"max_num_seqs": 0}):
+    for bad_kwargs in ({"max_tokens": True}, {"max_model_len": True}, {"max_num_seqs": True}, {"max_num_seqs": 0}, {"model": "Qwen/Qwen3.5-9B"}, {"model": "meta-llama/Llama-3.1-8B-Instruct"}, {"model": "RedHatAI/Qwen3.5-9B-quantized.w8a8@main"}, {"model": "unknown"}, {"model": ""}, {"reasoning_effort": "high"}, {"reasoning_effort": "medium"}, {"reasoning_effort": "low"}, {"reasoning_effort": "xhigh"}, {"reasoning_effort": "none"}, {"reasoning_effort": ""}, {"reasoning_effort": "on", "enable_thinking": False}):
         with pytest.raises(AssertionError):
-            Qwen9B(**bad_kwargs)
+            VLLM(**bad_kwargs)
+
+
+def test_vllm_native_on_off_reasoning_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
+    monkeypatch.setattr(vllm.current_platform, "is_cpu", lambda: False)
+    stub = _stub_engine(monkeypatch)
+    with VLLM(model="qwen9b", reasoning_effort="on") as on_model:
+        assert on_model.enable_thinking is True and on_model.reasoning_effort == "on"
+    with VLLM(model="qwen9b", reasoning_effort="off") as off_model:
+        assert off_model.enable_thinking is False and off_model.reasoning_effort == "off"
+    assert stub.args[0].reasoning_parser == "qwen3" and not hasattr(stub.args[1], "reasoning_parser")
 
 
 def _assert_shutdown_on_error_and_atexit(monkeypatch: pytest.MonkeyPatch) -> None:
     stub = _stub_engine(monkeypatch)
     for exc in (RuntimeError("body boom"), KeyboardInterrupt()):
         stub.events.clear()
-        with pytest.raises(type(exc)) as caught, Qwen9B() as failing_model:
+        with pytest.raises(type(exc)) as caught, VLLM() as failing_model:
             Mock(side_effect=exc)()
         assert caught.value is exc and stub.events == ["RedHatAI:shutdown:True"] and failing_model.loop.is_closed()
     stub.events.clear()
     stub.atexit_events.clear()
     stub.atexit_callbacks.clear()
-    bare = Qwen9B()
+    bare = VLLM()
     assert stub.atexit_events == ["register"] and len(stub.atexit_callbacks) == 1 and bare.thread.is_alive()
     stub.atexit_callbacks[0]()
     assert stub.events == ["RedHatAI:shutdown:True"] and stub.atexit_events == ["register", "unregister"]
@@ -161,9 +178,9 @@ def test_vllm_context_manager_shutdown_idempotent_and_rejects_post_close(monkeyp
         monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
     else:
         monkeypatch.setenv("TINY_HARNESS_GPU_POOL", env_pool)
-    tokenizer = AutoTokenizer.from_pretrained(Qwen27B.repo, revision=Qwen27B.revision)
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.8-27B", revision="37561816e66b5b9153b1b64c10968c18c1e6f4a0")
     stub = _stub_engine(monkeypatch, tokenizer=tokenizer)
-    with Qwen9B(max_tokens=4096) as model:
+    with VLLM(max_tokens=4096) as model:
         assert stub.atexit_events == ["register"] and model.thread.is_alive()
         reply, err = model([{"role": "user", "content": "hi"}], [])
         assert err is None and reply.content == "done" and reply.reasoning == "t"
@@ -196,19 +213,19 @@ def test_vllm_init_failure_cleans_up_loop_without_leaking_thread(monkeypatch: py
     monkeypatch.setattr(vllm.atexit, "register", registered.append)
     with monkeypatch.context() as m, pytest.raises(type(exc)) as caught:
         m.setattr(vllm, "start_blocking_portal", Mock(side_effect=exc))
-        Qwen9B()
+        VLLM()
     assert caught.value is exc and not registered
     created_loops: list[asyncio.AbstractEventLoop] = []
     created_threads: list[threading.Thread] = []
     monkeypatch.setattr(vllm, "start_blocking_portal", lambda: _tracked_portal(created_loops.append, created_threads.append))
     monkeypatch.setattr(vllm.AsyncLLM, "from_engine_args", Mock(side_effect=exc))
     with pytest.raises(type(exc)) as caught:
-        Qwen9B()
+        VLLM()
     assert caught.value is exc and not registered and len(created_loops) == 1 and created_loops[0].is_closed() and len(created_threads) == 1 and not created_threads[0].is_alive()
     stub = _stub_engine(monkeypatch)
     monkeypatch.setattr(vllm.atexit, "register", Mock(side_effect=exc))
     with pytest.raises(type(exc)) as caught:
-        Qwen9B()
+        VLLM()
     assert caught.value is exc and stub.events == ["RedHatAI:shutdown:True"] and len(created_loops) == 2 and created_loops[1].is_closed() and len(created_threads) == 2 and not created_threads[1].is_alive()
 
 
@@ -239,12 +256,12 @@ def _wait_seen(seen_ids: list[str], target: int) -> None:
 
 def test_vllm_pooled_concurrent_chat_complete_and_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TINY_HARNESS_GPU_POOL", "2")
-    tokenizer = AutoTokenizer.from_pretrained(Qwen27B.repo, revision=Qwen27B.revision)
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.8-27B", revision="37561816e66b5b9153b1b64c10968c18c1e6f4a0")
     seen_ids: list[str] = []
     in_flight: list[str] = []
     blocked = [False]
     _stub_engine(monkeypatch, generate=lambda prompt, params, request_id: _concurrent_generate(prompt, params, request_id, (seen_ids.append, in_flight.append, lambda: len(in_flight), lambda: blocked[0])), tokenizer=tokenizer)
-    with Qwen9B() as model:
+    with VLLM() as model:
         samples = model(requests=[("a", 41), ("b", 42), ("c", 43), ("d", 44)])
         assert [text for text, _, _ in samples] == ["s41", "s42", "s43", "s44"] and len(set(seen_ids)) == 4
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -270,7 +287,7 @@ async def _close_on_loop(model: VLLM) -> None:
 
 def _assert_engine_error_close(monkeypatch: pytest.MonkeyPatch, on_loop: bool) -> None:
     stub = _stub_engine(monkeypatch, on_shutdown=Mock(side_effect=RuntimeError("engine fail")))
-    failing = Qwen9B()
+    failing = VLLM()
     with pytest.raises(RuntimeError, match="engine fail"):
         if on_loop:
             failing.portal.call(failing.__exit__)
@@ -285,14 +302,14 @@ def _assert_engine_error_close(monkeypatch: pytest.MonkeyPatch, on_loop: bool) -
 def test_vllm_close_from_loop_thread_reentrant_and_engine_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
     stub = _stub_engine(monkeypatch)
-    model = Qwen9B()
+    model = VLLM()
     model.portal.start_task_soon(_close_on_loop, model).result(timeout=4)
     model.thread.join(timeout=4.0)
     assert stub.events == ["RedHatAI:shutdown:True"] and stub.atexit_events == ["register", "unregister"]
     assert not model.thread.is_alive() and model.loop.is_closed()
     holder: list[VLLM] = []
     re_stub = _stub_engine(monkeypatch, on_shutdown=lambda: holder[0].__exit__())
-    reentrant = Qwen9B()
+    reentrant = VLLM()
     holder.append(reentrant)
     reentrant.__exit__()
     assert re_stub.events == ["RedHatAI:shutdown:True"] and not reentrant.thread.is_alive() and reentrant.loop.is_closed()

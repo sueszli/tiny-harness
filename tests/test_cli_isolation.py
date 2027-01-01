@@ -12,17 +12,17 @@ from uuid import uuid4
 import pytest
 
 from tests.cli_guard import register_stub
-from tiny_harness.llms.antigravity import Antigravity, AntigravityNeonLow
-from tiny_harness.llms.claude import Claude, ClaudeHaiku
-from tiny_harness.llms.codex import Codex, CodexLuna
+from tiny_harness.llms.antigravity import Antigravity
+from tiny_harness.llms.claude import Claude
+from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper
-from tiny_harness.llms.pi import Pi, PiAstraLow
+from tiny_harness.llms.pi import Pi
 
 
 class _C:
-    PROVIDERS: tuple[type[HarnessWrapper], ...] = (PiAstraLow, ClaudeHaiku, AntigravityNeonLow, CodexLuna)
-    STATE_VARS: ClassVar[dict[type[HarnessWrapper], tuple[str, ...]]] = {PiAstraLow: ("PI_CODING_AGENT_DIR",), ClaudeHaiku: ("CLAUDE_CONFIG_DIR",), AntigravityNeonLow: ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"), CodexLuna: ("CODEX_HOME",)}
-    AUTH_SPEC: ClassVar[dict[type[HarnessWrapper], tuple[str, str, str]]] = {CodexLuna: (".codex", "CODEX_HOME", "auth.json"), PiAstraLow: (".pi/agent", "PI_CODING_AGENT_DIR", "auth.json"), ClaudeHaiku: (".claude", "CLAUDE_CONFIG_DIR", ".credentials.json"), AntigravityNeonLow: (".gemini/antigravity-cli", "ANTIGRAVITY_APP_DATA_DIR", "antigravity-oauth-token")}
+    PROVIDERS: tuple[type[HarnessWrapper], ...] = (Pi, Claude, Antigravity, Codex)
+    STATE_VARS: ClassVar[dict[type[HarnessWrapper], tuple[str, ...]]] = {Pi: ("PI_CODING_AGENT_DIR",), Claude: ("CLAUDE_CONFIG_DIR",), Antigravity: ("ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR"), Codex: ("CODEX_HOME",)}
+    AUTH_SPEC: ClassVar[dict[type[HarnessWrapper], tuple[str, str, str]]] = {Codex: (".codex", "CODEX_HOME", "auth.json"), Pi: (".pi/agent", "PI_CODING_AGENT_DIR", "auth.json"), Claude: (".claude", "CLAUDE_CONFIG_DIR", ".credentials.json"), Antigravity: (".gemini/antigravity-cli", "ANTIGRAVITY_APP_DATA_DIR", "antigravity-oauth-token")}
     CONFIG_VARS: tuple[str, ...] = ("CODEX_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "JETSKI_APP_DATA_DIR", "CLOUDSDK_CONFIG", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
     def __new__(cls) -> None:
@@ -83,7 +83,7 @@ def test_cli_isolates_home_tmpdir_and_state_outside_cwd_per_call(tmp_path: Path,
     first = json.loads(model([{"role": "user", "content": "one"}]))
     second = json.loads(model([{"role": "user", "content": "two"}]))
     assert first["cwd"] != second["cwd"] and first["paths"]["HOME"] != second["paths"]["HOME"] and first["paths"]["TMPDIR"] != second["paths"]["TMPDIR"]
-    expected_entries = ["instructions.md"] if cls in (ClaudeHaiku, CodexLuna) else []
+    expected_entries = ["instructions.md"] if cls in (Claude, Codex) else []
     for run in (first, second):
         cwd, home, tmpdir = Path(run["cwd"]), Path(run["paths"]["HOME"]), Path(run["paths"]["TMPDIR"])
         assert run["entries"] == expected_entries and not home.is_relative_to(cwd) and not tmpdir.is_relative_to(cwd)
@@ -108,7 +108,7 @@ def test_cli_env_positive_allowlist_and_provider_only_auth(tmp_path: Path, monke
         emit(json.dumps({{"keys": sorted(os.environ), "checked": {{k: os.environ[k] for k in wanted if k in os.environ}}}}))
     """)
     seen = json.loads(_with_stub(tmp_path, monkeypatch, cls, body)([{"role": "user", "content": "env"}]))
-    allowed_keys = set(HarnessWrapper.base_env) | set(cls.auth_env) | {"HOME", "TMPDIR", "TERM", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", *_C.STATE_VARS[cls], *({"CLOUDSDK_CONFIG"} if cls is AntigravityNeonLow else ())}
+    allowed_keys = set(HarnessWrapper.base_env) | set(cls.auth_env) | {"HOME", "TMPDIR", "TERM", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", *_C.STATE_VARS[cls], *({"CLOUDSDK_CONFIG"} if cls is Antigravity else ())}
     assert set(seen["keys"]) <= allowed_keys and not (set(seen["keys"]) & set(unrelated))
     assert {k: seen["checked"][k] for k in safe} == safe
     expected_auth = {k: str((tmp_path / v).absolute()) if k == "GOOGLE_APPLICATION_CREDENTIALS" else v for k, v in all_auth.items() if k in cls.auth_env}
@@ -117,7 +117,7 @@ def test_cli_env_positive_allowlist_and_provider_only_auth(tmp_path: Path, monke
 
 def _populate_auth_dirs(host_home: Path, src: Path, cls: type[HarnessWrapper], auth_name: str) -> None:
     targets = {src: [auth_name]}
-    if cls is AntigravityNeonLow:
+    if cls is Antigravity:
         targets[src] += ["auth.json", "credentials.json", "oauth_creds.json"]
         targets[host_home / ".gemini"] = ["oauth_creds.json", "google_accounts.json"]
         targets[host_home / ".config/gcloud"] = ["application_default_credentials.json"]
@@ -145,7 +145,7 @@ def test_cli_links_only_specific_auth_files_without_reading(tmp_path: Path, monk
     _populate_auth_dirs(host_home, src, cls, auth_name)
     model = _with_stub(tmp_path, monkeypatch, cls, _home_tree_body(cls.binary))
     result = json.loads(model([{"role": "user", "content": "auth"}]))
-    generated = {".pi/agent/models.json": "regular"} if cls is PiAstraLow else {}
+    generated = {".pi/agent/models.json": "regular"} if cls is Pi else {}
     assert result["found"] == {**generated, f"{rel_dir}/{auth_name}": str(src / auth_name)} and not Path(result["home"]).is_relative_to(Path(result["cwd"]))
     empty_home = tmp_path / "empty_home"
     empty_home.mkdir()
@@ -169,7 +169,7 @@ def test_codex_runs_in_a_home_with_only_the_auth_file(tmp_path: Path, monkeypatc
         assert [path.name for path in directory.iterdir()] == ["auth.json"]
         emit(str((directory / "auth.json").readlink()))
     """)
-    model = _with_stub(tmp_path, monkeypatch, CodexLuna, body)
+    model = _with_stub(tmp_path, monkeypatch, Codex, body)
     assert model.binary == "codex" and model([]) == str(tmp_path / "auth.json")
 
 
@@ -184,7 +184,7 @@ def test_pi_pinned_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         {_envelope_code("pi")}
         emit((Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json").read_text())
     """)
-    profile = json.loads(_with_stub(tmp_path, monkeypatch, PiAstraLow, body)([]))
+    profile = json.loads(_with_stub(tmp_path, monkeypatch, Pi, body)([]))
     assert profile == {"providers": {"openai": {"api": "openai-responses", "baseUrl": "https://api.openai.com/v1", "models": [{"id": "gpt-6.3-astra", "reasoning": True, "contextWindow": 1_050_000, "maxTokens": 128_000}]}}}
 
 
@@ -200,7 +200,7 @@ def _setup_antigravity_dirs(tmp_path: Path) -> tuple[Path, Path, Path]:
 def test_antigravity_supports_jetski_and_adc_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     jetski, app_dir, gcloud = _setup_antigravity_dirs(tmp_path)
-    model = _with_stub(tmp_path, monkeypatch, AntigravityNeonLow, _home_tree_body("agy"))
+    model = _with_stub(tmp_path, monkeypatch, Antigravity, _home_tree_body("agy"))
     monkeypatch.setenv("JETSKI_APP_DATA_DIR", jetski.name)
     res_jetski = json.loads(model([{"role": "user", "content": "jetski"}]))
     assert res_jetski["found"] == {".gemini/antigravity-cli/antigravity-oauth-token": str(jetski / "antigravity-oauth-token")} and res_jetski["cloudsdk"] is None
@@ -257,7 +257,7 @@ def test_cli_allows_large_provider_files_under_small_output_limit(tmp_path: Path
         (Path(os.environ["TMPDIR"]) / "scratch.bin").write_bytes(b"t" * 65536)
         emit("ok")
     """)
-    model = _with_stub(tmp_path, monkeypatch, CodexLuna, body)
+    model = _with_stub(tmp_path, monkeypatch, Codex, body)
     model.max_output = 4096
     assert model([{"role": "user", "content": "cache"}]) == "ok"
     assert not Path(marker.read_text()).exists()
@@ -274,7 +274,7 @@ def _assert_stream_flood(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker
             out.write("x" * 1024)
             out.flush()
     """)
-    flood_model = _with_stub(tmp_path, monkeypatch, CodexLuna, flood_body)
+    flood_model = _with_stub(tmp_path, monkeypatch, Codex, flood_body)
     flood_model.max_output = 4096
     flood_model.timeout = 10
     start = time.monotonic()
@@ -288,7 +288,7 @@ def test_cli_bounds_stdout_and_stderr_and_drains_concurrently(tmp_path: Path, mo
     marker = tmp_path / "last_root"
     concurrent_body = f"import json, os, sys\nfrom pathlib import Path\n{_envelope_code('pi')}\nPath({str(marker)!r}).write_text(str(Path(os.getcwd()).parent))\nprompt = sys.stdin.read()\nsys.stderr.write('e' * 131072)\nsys.stderr.flush()\nemit(str(len(prompt)))"
     big_prompt = "p" * 131072
-    ok_model = _with_stub(tmp_path, monkeypatch, PiAstraLow, concurrent_body)
+    ok_model = _with_stub(tmp_path, monkeypatch, Pi, concurrent_body)
     ok_model.max_output = 262144
     assert int(ok_model([{"role": "user", "content": big_prompt}])) > len(big_prompt) and not Path(marker.read_text()).exists()
     flood_model = _assert_stream_flood(tmp_path, monkeypatch, marker, "stdout")
@@ -330,7 +330,7 @@ def test_cli_kills_process_group_even_when_child_holds_pipes_open(tmp_path: Path
         Path({str(record)!r}).write_text(json.dumps({{"pid": child.pid, "cwd": os.getcwd(), "home": os.environ["HOME"]}}))
         {tail}
     """)
-    model = _with_stub(tmp_path, monkeypatch, CodexLuna, body)
+    model = _with_stub(tmp_path, monkeypatch, Codex, body)
     model.timeout = 10 if succeed else 2
     start = time.monotonic()
     if succeed:

@@ -7,7 +7,7 @@ from vllm.renderers.params import ChatParams
 
 from tests.conftest import require_compute_node
 from tests.vllm_prompt import prompt_tokens
-from tiny_harness.llms.vllm import VLLM, Goedel8B, Qwen9B
+from tiny_harness.llms.vllm import VLLM
 from tiny_harness.tools.tool import discover_tools
 
 
@@ -33,17 +33,17 @@ class ModelValidation:
     @staticmethod
     def _model_switch() -> None:
         start = time.time()
-        with Goedel8B(max_tokens=1) as peer:
+        with VLLM(model="goedel8b", max_tokens=1) as peer:
             ((_, _, tokens),) = peer(requests=[("Reply with OK.", 41)])
             assert tokens == 1
-        with Qwen9B(enable_thinking=False) as model:
+        with VLLM(model="qwen9b", reasoning_effort="off") as model:
             reply, error = model([{"role": "user", "content": "Reply with OK."}], [])
             assert error is None and reply.content
         print(f"PASS model_switch: {time.time() - start:.0f}s")
 
     def __new__(cls) -> None:
         require_compute_node()
-        with Qwen9B(enable_thinking=False, max_model_len=16384, max_tokens=4096) as model:
+        with VLLM(model="qwen9b", reasoning_effort="off", max_model_len=16384, max_tokens=4096) as model:
             ModelValidation._tokenizing(model)
             ModelValidation._response_grammar(model)
         ModelValidation._model_switch()

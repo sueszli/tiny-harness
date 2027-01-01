@@ -10,7 +10,7 @@ from pathlib import Path
 import click
 
 from tests.conftest import require_compute_node
-from tiny_harness.llms.vllm import VLLM, Qwen9B
+from tiny_harness.llms.vllm import VLLM
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
@@ -114,10 +114,10 @@ class Validations:
     def __new__(cls, *, compaction: bool = False) -> None:
         require_compute_node()
         if compaction:
-            with Qwen9B(max_model_len=32768, max_tokens=8192) as model:
+            with VLLM(model="qwen9b", max_model_len=32768, max_tokens=8192) as model:
                 Validations._compaction(model)
             return
-        with Qwen9B(enable_thinking=False, max_model_len=16384, max_tokens=4096) as model:
+        with VLLM(model="qwen9b", reasoning_effort="off", max_model_len=16384, max_tokens=4096) as model:
             Validations._write_and_run(model)
             Validations._edit(model)
             Validations._two_agents(model)

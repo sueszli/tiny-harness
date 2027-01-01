@@ -6,7 +6,7 @@ import math
 import os
 import threading
 from contextlib import ExitStack
-from typing import Any, ClassVar, cast, override
+from typing import Any, ClassVar, Literal, NamedTuple, cast, override
 from uuid import uuid4
 
 from anyio.from_thread import start_blocking_portal
@@ -26,16 +26,53 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from tiny_harness.llms.model import Model, Reply
 
 
-class VLLM(Model, abstract=True):
-    repo: ClassVar[str]
-    revision: ClassVar[str]
-    _max_model_len: ClassVar[int]
-    _max_tokens: ClassVar[int]
-    _max_num_seqs: ClassVar[int | None] = None
-    _max_images: ClassVar[int] = 0
-    _gpu_memory_utilization: ClassVar[float] = 0.92
-    _enforce_eager: ClassVar[bool] = False
+class VLLM(Model):
+    class _Spec(NamedTuple):
+        repo: str
+        revision: str
+        max_model_len: int
+        max_tokens: int
+        max_num_seqs: int | None
+        max_images: int
+        gpu_memory_utilization: float
+        enforce_eager: bool
+        strip_think: bool
+
+    default_model: ClassVar[str] = "qwen9b"
+    _specs: ClassVar[dict[str, _Spec]] = {"qwen9b": _Spec(repo="RedHatAI/Qwen3.5-9B-quantized.w8a8", revision="4257ccf0e5c6f87246fd96ea2e4fb16817101558", max_model_len=32768, max_tokens=8192, max_num_seqs=8, max_images=4, gpu_memory_utilization=0.85, enforce_eager=True, strip_think=True), "qwen27b": _Spec(repo="Qwen/Qwen3.8-27B", revision="37561816e66b5b9153b1b64c10968c18c1e6f4a0", max_model_len=262144, max_tokens=32768, max_num_seqs=None, max_images=8, gpu_memory_utilization=0.92, enforce_eager=False, strip_think=True), "goedel8b": _Spec(repo="Goedel-LM/Goedel-Code-Prover-8B", revision="858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef", max_model_len=8192, max_tokens=4096, max_num_seqs=1, max_images=0, gpu_memory_utilization=0.88, enforce_eager=True, strip_think=False)}
+    repo: str
+    revision: str
+    model: str
+    reasoning_effort: Literal["on", "off"] = "on"
     enable_thinking: bool = True
+    supports_images: bool = False
+    _max_images: int = 0
+    _strip_think: bool | None = None
+
+    @staticmethod
+    def _spec(model: object) -> _Spec:
+        if model is None:
+            return VLLM._specs[VLLM.default_model]
+        assert isinstance(model, str), "vLLM model must be a non-empty string"
+        name = model.strip()
+        assert name, "vLLM model must be a non-empty string"
+        if name in VLLM._specs:
+            return VLLM._specs[name]
+        for spec in VLLM._specs.values():
+            if spec.repo == name:
+                return spec
+        assert False, f"unknown vLLM model {model!r}; expected one of {', '.join(VLLM._specs)} or canonical repo ID"
+
+    @staticmethod
+    def _resolve_thinking(reasoning_effort: object, enable_thinking: object) -> tuple[bool, Literal["on", "off"]]:
+        assert reasoning_effort is None or (isinstance(reasoning_effort, str) and reasoning_effort in ("on", "off")), f"invalid vLLM reasoning_effort {reasoning_effort!r}; expected 'on' or 'off'"
+        assert enable_thinking is None or type(enable_thinking) is bool, "invalid vLLM enable_thinking"
+        if reasoning_effort is not None:
+            thinking = reasoning_effort == "on"
+            assert enable_thinking is None or enable_thinking is thinking, "conflicting vLLM reasoning_effort and enable_thinking"
+        else:
+            thinking = True if enable_thinking is None else enable_thinking
+        return thinking, "on" if thinking else "off"
 
     def _loaded_model(self) -> str | None:
         config = getattr(self.engine, "model_config", None) or getattr(getattr(self.engine, "vllm_config", None), "model_config", None)
@@ -125,10 +162,8 @@ class VLLM(Model, abstract=True):
         tokens = len(result.token_ids)
         if finish != "stop":
             return (None, finish, tokens)
-        if isinstance(self, Goedel8B):
-            return (result.text, finish, tokens)
-        assert isinstance(self, (Qwen9B, Qwen27B)), f"sample does not support {type(self).__name__}"
-        if not self.enable_thinking:
+        assert self._strip_think is not None, f"sample does not support {type(self).__name__}"
+        if not self._strip_think or not self.enable_thinking:
             return (result.text, finish, tokens)
         *reasoning, answer = result.text.split("</think>")
         malformed = not reasoning or "<think>" in answer
@@ -142,7 +177,7 @@ class VLLM(Model, abstract=True):
     @override
     def _sample(self, requests: list[tuple[str, int]]) -> list[Model.Sample]:
         self._ready()
-        assert isinstance(self, (Qwen9B, Qwen27B, Goedel8B)), f"sample does not support {type(self).__name__}"
+        assert self._strip_think is not None, f"sample does not support {type(self).__name__}"
         prompts: dict[str, list[int]] = {}
         for text in dict.fromkeys(text for text, _ in requests):
             prompt = self._tokenize([{"role": "user", "content": text}], [])
@@ -217,9 +252,10 @@ class VLLM(Model, abstract=True):
             return Reply(usage={"prompt_tokens": max(len(prompt) + added_image_tokens, self.max_prompt_tokens + 1), "completion_tokens": 0}), self.context_full_error
         return self._parse_reply(out, len(prompt), (tools, response_grammar, bool(images)))
 
-    def _resolve_config(self, limits: tuple[int | None, int | None, int | None], enable_thinking: bool) -> tuple[bool, int, int, int | None, int]:
+    @staticmethod
+    def _resolve_config(spec: _Spec, limits: tuple[int | None, int | None, int | None]) -> tuple[bool, int, int, int | None, int]:
         cpu = current_platform.is_cpu()
-        tokens, context, sequences = (2048, 8192, 1) if cpu else (self._max_tokens, self._max_model_len, self._max_num_seqs)
+        tokens, context, sequences = (2048, 8192, 1) if cpu else (spec.max_tokens, spec.max_model_len, spec.max_num_seqs)
         raw = "1" if cpu else os.environ.get("TINY_HARNESS_GPU_POOL", "1")
         assert raw.isascii() and raw.isdigit() and raw[0] != "0", f"invalid TINY_HARNESS_GPU_POOL: {raw!r}"
         dp_size = int(raw)
@@ -229,10 +265,14 @@ class VLLM(Model, abstract=True):
         resolved_seqs = sequences if max_num_seqs is None else max_num_seqs
         assert type(token_budget) is int and type(resolved_len) is int and 0 < token_budget < resolved_len
         assert resolved_seqs is None or (type(resolved_seqs) is int and resolved_seqs > 0)
-        assert type(enable_thinking) is bool
         if dp_size > 1:
             resolved_seqs = min(2, resolved_seqs or 2)
         return cpu, token_budget, resolved_len, resolved_seqs, dp_size
+
+    @staticmethod
+    def _engine_options(cpu: bool, thinking: bool, spec: _Spec) -> dict[str, Any]:
+        mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": spec.max_images, "video": 0}} if spec.max_images > 0 and not cpu else {}
+        return ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": spec.gpu_memory_utilization, **mm_opts}) | ({"reasoning_parser": "qwen3"} if thinking else {})
 
     @override
     def __exit__(self, *_: object) -> None:
@@ -242,56 +282,24 @@ class VLLM(Model, abstract=True):
             self.closed = True
         self._stack.close()
 
-    def __init__(self, *, max_tokens: int | None = None, max_model_len: int | None = None, max_num_seqs: int | None = None, enable_thinking: bool = True) -> None:
-        cpu, token_budget, resolved_len, resolved_seqs, dp_size = self._resolve_config((max_tokens, max_model_len, max_num_seqs), enable_thinking)
+    def __init__(self, *, model: str | None = None, reasoning_effort: Literal["on", "off"] | None = None, max_tokens: int | None = None, max_model_len: int | None = None, max_num_seqs: int | None = None, enable_thinking: bool | None = None) -> None:
+        spec = VLLM._spec(model)
+        thinking, effort = VLLM._resolve_thinking(reasoning_effort, enable_thinking)
+        cpu, token_budget, resolved_len, resolved_seqs, dp_size = VLLM._resolve_config(spec, (max_tokens, max_model_len, max_num_seqs))
         os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-        self.token_budget = token_budget
-        self.enable_thinking = enable_thinking
-        self.max_prompt_tokens = resolved_len - token_budget
+        self.repo, self.revision, self.model = spec.repo, spec.revision, spec.repo
+        self.reasoning_effort, self.enable_thinking = effort, thinking
+        self.supports_images, self._max_images, self._strip_think = spec.max_images > 0 and not cpu, spec.max_images, spec.strip_think
+        self.token_budget, self.max_prompt_tokens = token_budget, resolved_len - token_budget
         self._close_lock = threading.Lock()
         with ExitStack() as stack:
             portal = stack.enter_context(start_blocking_portal())
             stack.callback(portal.call, portal.stop, True)
-            self.portal = portal
-            self.thread = portal.call(threading.current_thread)
-            self.loop = portal.call(asyncio.get_running_loop)
+            self.portal, self.thread, self.loop = portal, portal.call(threading.current_thread), portal.call(asyncio.get_running_loop)
             stack.callback(self._close_portal, stack.pop_all())
-            mm_opts: dict[str, Any] = {"limit_mm_per_prompt": {"image": self._max_images, "video": 0}} if self.supports_images else {}
-            options: dict[str, Any] = ({"dtype": "bfloat16", "language_model_only": True, "kv_cache_memory_bytes": 2 * 1024**3} if cpu else {"gpu_memory_utilization": self._gpu_memory_utilization, **mm_opts}) | ({"reasoning_parser": "qwen3"} if enable_thinking else {})
-            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or self._enforce_eager, disable_log_stats=True, **options))
+            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=self.repo, revision=self.revision, max_model_len=resolved_len, seed=41, max_num_seqs=resolved_seqs, data_parallel_size=dp_size, enforce_eager=cpu or spec.enforce_eager, disable_log_stats=True, **VLLM._engine_options(cpu, thinking, spec)))
             stack.callback(self._stop_engine)
             atexit.register(self.__exit__)
             stack.callback(atexit.unregister, self.__exit__)
             self._stack = stack.pop_all()
-
-
-class Qwen9B(VLLM):
-    supports_images: ClassVar[bool] = not current_platform.is_cpu()
-    _max_images: ClassVar[int] = 4
-    repo = "RedHatAI/Qwen3.5-9B-quantized.w8a8"
-    revision = "4257ccf0e5c6f87246fd96ea2e4fb16817101558"
-    _max_model_len = 32768
-    _max_tokens = 8192
-    _max_num_seqs = 8
-    _gpu_memory_utilization = 0.85
-    _enforce_eager = True
-
-
-class Qwen27B(VLLM):
-    supports_images: ClassVar[bool] = not current_platform.is_cpu()
-    _max_images: ClassVar[int] = 8
-    repo = "Qwen/Qwen3.8-27B"
-    revision = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
-    _max_model_len = 262144
-    _max_tokens = 32768
-
-
-class Goedel8B(VLLM):
-    repo = "Goedel-LM/Goedel-Code-Prover-8B"
-    revision = "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef"
-    _max_model_len = 8192
-    _max_tokens = 4096
-    _max_num_seqs = 1
-    _gpu_memory_utilization = 0.88
-    _enforce_eager = True

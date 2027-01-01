@@ -60,7 +60,7 @@ class Model:
 
     max_prompt_tokens: int
     name: ClassVar[str]
-    supports_images: ClassVar[bool] = False
+    supports_images: bool = False
     closed: bool = False
 
     _reply = "Reply as the assistant to the last message of the conversation below."
@@ -246,10 +246,15 @@ class Model:
 
 
 class HarnessWrapper(Model, abstract=True):
-    model_name: ClassVar[str]
+    default_model: ClassVar[str]
+    default_reasoning_effort: ClassVar[str | None] = None
     binary: ClassVar[str]
-    context_window: ClassVar[int]
+    context_window: int
     reserve = 32768
+    _context_windows: ClassVar[dict[str, int]] = {}
+    _reserves: ClassVar[dict[str, int]] = {}
+    model: str
+    reasoning_effort: str | None
     timeout: float = 1800
     max_output: int = 16 << 20
     base_env: ClassVar[tuple[str, ...]] = ("PATH", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy")
@@ -431,14 +436,23 @@ class HarnessWrapper(Model, abstract=True):
             err = f"error: {err[:1000]}"
         return Reply(reply.reasoning, reply.content, reply.calls, usage, reply.model, reply.error), err
 
-    @property
-    def model(self) -> str:
-        return self.model_name
+    @staticmethod
+    def _nonempty(value: object, label: str) -> str:
+        assert isinstance(value, str), f"{label} must be a non-empty string"
+        text = value.strip()
+        assert text and not text.startswith("-") and all("!" <= c <= "~" for c in text), f"{label} is invalid"
+        return text
 
-    def __init__(self, *, timeout: float | None = None, max_output: int | None = None) -> None:
+    def __init__(self, *, model: str | None = None, reasoning_effort: str | None = None, timeout: float | None = None, max_output: int | None = None) -> None:
         assert shutil.which(self.binary), f"{self.binary} is not installed"
+        selected = self.default_model if model is None else HarnessWrapper._nonempty(model, f"{self.binary} model")
+        effort = self.default_reasoning_effort if reasoning_effort is None else HarnessWrapper._nonempty(reasoning_effort, f"{self.binary} reasoning_effort")
         self.timeout = self.timeout if timeout is None else timeout
         self.max_output = self.max_output if max_output is None else max_output
         assert type(self.timeout) in (int, float) and math.isfinite(self.timeout) and self.timeout > 0, f"{self.binary} failed: invalid timeout"
         assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
+        self.model = selected
+        self.reasoning_effort = effort
+        self.context_window = self._context_windows.get(selected, self.context_window)
+        self.reserve = self._reserves.get(selected, self.reserve)
         self.max_prompt_tokens = self.context_window - self.reserve

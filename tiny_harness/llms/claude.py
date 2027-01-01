@@ -6,8 +6,9 @@ from more_itertools import one
 from tiny_harness.llms.model import HarnessWrapper, Reply
 
 
-class Claude(HarnessWrapper, abstract=True):
+class Claude(HarnessWrapper):
     binary = "claude"
+    default_model = "claude-haiku-5-5"
     context_window = 1000000
     auth_env = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL")
     _grammar_parse_error: ClassVar[bool] = True
@@ -25,7 +26,8 @@ class Claude(HarnessWrapper, abstract=True):
 
     @override
     def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:
-        command = [self.binary, "-p", "--verbose", "--model", self.model_name, "--output-format", "stream-json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--system-prompt-file", f"{tmp}/instructions.md"]
+        effort = ["--effort", self.reasoning_effort] if self.reasoning_effort is not None else []
+        command = [self.binary, "-p", "--verbose", "--model", self.model, *effort, "--output-format", "stream-json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--system-prompt-file", f"{tmp}/instructions.md"]
         return [*command, *(["--json-schema", schema] if schema is not None else []), "Reply as your instructions say."], None
 
     @override
@@ -41,19 +43,3 @@ class Claude(HarnessWrapper, abstract=True):
         text = json.dumps(value) if has_structured else out["result"]
         assert isinstance(text, str), "claude failed: expected text"
         return Reply("", text, [], {}, Claude._reported_model(events, out)), out
-
-
-class ClaudeHaiku(Claude):
-    model_name = "claude-haiku-5-5"
-
-
-class ClaudeSonnet(Claude):
-    model_name = "claude-sonnet-5-5"
-
-
-class ClaudeOpus(Claude):
-    model_name = "claude-opus-5-5"
-
-
-class ClaudeFable(Claude):
-    model_name = "claude-fable-5-2"
