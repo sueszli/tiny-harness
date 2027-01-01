@@ -3,21 +3,17 @@ import errno
 import inspect
 import io
 import json
-import os
 import re
 import resource
-import struct
 import time
 import tomllib
 from abc import abstractmethod
 from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import Any, ClassVar, Self, get_origin
+from typing import Any, ClassVar, get_origin
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from pikepdf import Dictionary, Name, Pdf, String
-from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 from pytest_mock import MockerFixture
 
@@ -25,7 +21,6 @@ from tiny_harness.agents.agent import Agent
 from tiny_harness.agents.lean_author import LeanAuthor
 from tiny_harness.agents.lean_prover import LeanProver
 from tiny_harness.agents.velvet_author import VelvetAuthor
-from tiny_harness.llms.model import Model
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.bash import Bash
@@ -156,7 +151,7 @@ def test_tool_requires_constructor_at_class_definition() -> None:
 
 def test_tools_have_their_spec_and_order(core_tools: tuple[type[Tool], ...]) -> None:
     discovered = discover_tools()
-    assert Read.spec == {"type": "function", "function": {"name": "read", "description": "Read a UTF-8 text file up to 10 MiB or a PDF file up to 32,000,000 bytes. For text files, returns up to limit lines starting at line offset (1-indexed). For PDFs, returns delimited per-page extracted text; pass pages (e.g. '1', '2-5', '1,3,5-7') to select 1-indexed pages, and render=true on multimodal models to also attach bounded rendered page images (at most 4 pages per read).", "parameters": {"additionalProperties": False, "properties": {"path": {"title": "Path", "type": "string"}, "offset": {"default": 1, "title": "Offset", "type": "integer"}, "limit": {"default": 2000, "minimum": 1, "title": "Limit", "type": "integer"}, "pages": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Pages"}, "render": {"default": False, "title": "Render", "type": "boolean"}}, "required": ["path"], "type": "object"}}}
+    assert Read.spec == {"type": "function", "function": {"name": "read", "description": "Read a UTF-8 text file up to 10 MiB. Returns up to limit lines starting at line offset (1-indexed).", "parameters": {"additionalProperties": False, "properties": {"path": {"title": "Path", "type": "string"}, "offset": {"default": 1, "title": "Offset", "type": "integer"}, "limit": {"default": 2000, "minimum": 1, "title": "Limit", "type": "integer"}}, "required": ["path"], "type": "object"}}}
     assert discovered == core_tools
     assert list(CompileVelvet.spec["function"]["parameters"]["properties"]) == ["source", "timeout"]
     assert list(LeanAuthor.spec["function"]["parameters"]["properties"]) == ["text"]
@@ -731,44 +726,6 @@ def test_velvet_failed_compile_diagnostics(monkeypatch: pytest.MonkeyPatch, diag
     assert eval_velvet_suite(Const.BODY, tests=Const.GUARDS) == "compile_fail"
 
 
-def make_pdf(pages: list[str], *, draw_box: bool = False, mediabox: tuple[int, int, int, int] = (0, 0, 200, 100), user_unit: float | None = None) -> bytes:
-    out = io.BytesIO()
-    with Pdf.new() as pdf:
-        font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
-        for text in pages:
-            page = pdf.add_blank_page()
-            page.MediaBox = list(mediabox)
-            if user_unit is not None:
-                page.UserUnit = user_unit
-            page.Resources = Dictionary(Font=Dictionary(F1=font))
-            stream = b"0 0 1 rg 10 10 60 30 re f 0 0 0 rg\n" if draw_box else b""
-            if text:
-                lines = (String(line.encode()).unparse() + b" Tj" for line in text.split("\n"))
-                stream += b"BT /F1 12 Tf 10 70 Td\n" + b"\n0 -14 Td\n".join(lines) + b"\nET"
-            page.Contents = pdf.make_stream(stream)
-        pdf.save(out, compress_streams=False, deterministic_id=True, min_version="1.4")
-    return out.getvalue()
-
-
-def mutate_pdf(pdf: bytes, marker: bytes, replacement: bytes) -> bytes:
-    assert pdf.count(marker) == 1
-    return pdf.replace(marker, replacement)
-
-
-class VisionModel(Model, abstract=True):
-    supports_images: ClassVar[bool] = True
-
-    def __new__(cls) -> Self:
-        return object.__new__(cls)
-
-
-class _TextOnlyModel(Model, abstract=True):
-    supports_images: ClassVar[bool] = False
-
-    def __new__(cls) -> Self:
-        return object.__new__(cls)
-
-
 class LongImageTool(Tool):
     _description = "Return long text with images"
     images: ClassVar[tuple[tuple[str, bytes], ...]] = ()
@@ -780,22 +737,22 @@ class LongImageTool(Tool):
 class OtherTool(Tool):
     _description = "other tool"
 
-    def __new__(cls, record_read: str, number_pdf_lines: str) -> str:
-        return record_read + number_pdf_lines
+    def __new__(cls, record_read: str) -> str:
+        return record_read
 
 
 class OtherAgent(Agent):
     _description = "other agent"
 
-    def __new__(cls, record_read: str, number_pdf_lines: str) -> str:
-        return record_read + number_pdf_lines
+    def __new__(cls, record_read: str) -> str:
+        return record_read
 
 
 class PublicRead(Read):
     _excluded_parameters = ()
 
-    def __new__(cls, record_read: str, number_pdf_lines: str) -> str:
-        return record_read + number_pdf_lines
+    def __new__(cls, record_read: str) -> str:
+        return record_read
 
 
 class OtherRead(Read):
@@ -810,183 +767,33 @@ class Diagnostic(Agent):
         return {"report": "ok", "errors": ["failure"]}
 
 
-def test_read_pdf_delimited_text_and_page_selection(tmp_path: Path) -> None:
-    (tmp_path / "paper.pdf").write_bytes(make_pdf(["Alpha line 1\nAlpha line 2", "", "Gamma page"]))
-    assert call(("read", {"path": "paper.pdf"}), tmp_path) == "--- page 1 of 3 ---\nAlpha line 1\nAlpha line 2\n\n--- page 2 of 3 ---\n[no extractable text]\n\n--- page 3 of 3 ---\nGamma page"
-    assert call(("read", {"path": "paper.pdf", "pages": "2"}), tmp_path) == "--- page 2 of 3 ---\n[no extractable text]"
-    assert call(("read", {"path": "paper.pdf", "pages": "1-2"}), tmp_path) == "--- page 1 of 3 ---\nAlpha line 1\nAlpha line 2\n\n--- page 2 of 3 ---\n[no extractable text]"
-    assert call(("read", {"path": "paper.pdf", "pages": "3, 1-2, 2"}), tmp_path) == "--- page 3 of 3 ---\nGamma page\n\n--- page 1 of 3 ---\nAlpha line 1\nAlpha line 2\n\n--- page 2 of 3 ---\n[no extractable text]"
-    assert call(("read", {"path": "paper.pdf", "pages": "1", "offset": 2, "limit": 1}), tmp_path) == "Alpha line 1\n[1 more lines, use offset=3]"
-    (tmp_path / "indent.pdf").write_bytes(make_pdf(["  Indented\nPlain"]))
-    assert call(("read", {"path": "indent.pdf"}), tmp_path) == "--- page 1 of 1 ---\n Indented\nPlain"
-    cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <41> <03B1> <42> <D800> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end"
-    uni_pdf = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [4 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >> endobj\n4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >> endobj\n5 0 obj << /Length 36 >>\nstream\nBT /F1 12 Tf 10 70 Td (A B) Tj ET\nendstream\nendobj\n6 0 obj << /Length " + str(len(cmap)).encode() + b" >>\nstream\n" + cmap + b"\nendstream\nendobj\ntrailer << /Size 7 /Root 1 0 R >>\n%%EOF\n"
-    (tmp_path / "unicode.pdf").write_bytes(uni_pdf)
-    assert call(("read", {"path": "unicode.pdf"}), tmp_path) == "--- page 1 of 1 ---\n\u03b1\ufffd"
-    for rel in ("UPPER.PDF", "-dash.pdf", "dir\n/doc.pdf"):
-        p = tmp_path / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(make_pdf(["Odd path ok"]))
-        assert call(("read", {"path": rel}), tmp_path) == "--- page 1 of 1 ---\nOdd path ok"
-
-
-def test_read_pdf_errors_and_limits(tmp_path: Path) -> None:
-    sample = make_pdf(["Page one", "Page two", "Page three"])
-    (tmp_path / "sample.pdf").write_bytes(sample)
-    (tmp_path / "locked.pdf").write_bytes(mutate_pdf(sample, b"trailer << ", b"trailer << /Encrypt << /Filter /Standard /V 1 /R 2 /O <" + b"00" * 32 + b"> /U <" + b"00" * 32 + b"> /P -4 >> "))
-    assert call(("read", {"path": "locked.pdf"}), tmp_path) == "error: locked.pdf is encrypted"
-
-    (tmp_path / "corrupt.pdf").write_bytes(b"not a pdf at all")
-    assert call(("read", {"path": "corrupt.pdf"}), tmp_path).startswith("error: corrupt.pdf is not a valid PDF")
-    (tmp_path / "empty.pdf").write_bytes(b"")
-    assert call(("read", {"path": "empty.pdf"}), tmp_path).startswith("error: empty.pdf is not a valid PDF")
-
-    (tmp_path / "zero.pdf").write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\nxref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \ntrailer << /Size 3 /Root 1 0 R >>\nstartxref\n107\n%%EOF\n")
-    assert call(("read", {"path": "zero.pdf"}), tmp_path) == "error: zero.pdf has no pages"
-
-    (tmp_path / "huge.pdf").write_bytes(b"0" * 32_000_001)
-    assert call(("read", {"path": "huge.pdf"}), tmp_path) == "error: huge.pdf is larger than 32000000 bytes"
-
-    for bad in ("", "   ", "0", "-1", "3-1", "1-4", "4", "abc", "1,,2"):
-        assert call(("read", {"path": "sample.pdf", "pages": bad}), tmp_path).startswith("error:")
-
-    (tmp_path / "many.pdf").write_bytes(make_pdf([""] * 105))
-    assert "select at most 100 pages" in call(("read", {"path": "many.pdf"}), tmp_path)
-    assert call(("read", {"path": "many.pdf", "pages": "1-2"}), tmp_path) == "--- page 1 of 105 ---\n[no extractable text]\n\n--- page 2 of 105 ---\n[no extractable text]"
-
-    (tmp_path / "note.txt").write_text("line1\nline2\n")
-    assert call(("read", {"path": "note.txt"}), tmp_path) == "line1\nline2"
-    assert call(("read", {"path": "note.txt", "pages": "1"}), tmp_path) == "error: pages and render are only supported for PDF files"
-    assert call(("read", {"path": "note.txt", "render": True}), tmp_path) == "error: pages and render are only supported for PDF files"
-
-
-def _assert_pdf_render_caps(sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch, images: tuple[tuple[str, bytes], ...]) -> None:
+def test_long_image_tool_clips_text_and_keeps_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    images = (("img", b"\x89PNG\r\n\x1a\n"),)
     monkeypatch.setattr(LongImageTool, "images", images)
-    with monkeypatch.context() as m:
-        m.setattr(ExecutionLoop, "_max_chars", 200)
-        [(clipped, attached)] = dispatch([(LongImageTool.name, {})], sandbox, [LongImageTool])
+    monkeypatch.setattr(ExecutionLoop, "_max_chars", 200)
+    [(clipped, attached)] = dispatch([(LongImageTool.name, {})], Sandbox(tmp_path), [LongImageTool])
     assert attached == images and "characters cut" in clipped
-    with monkeypatch.context() as m:
-        m.setattr("tiny_harness.tools.read._PdfReader._max_image_bytes", 16)
-        assert "exceeds 16 bytes" in dispatch([("read", {"path": "fig.pdf", "pages": "1", "render": True})], sandbox, [Read], VisionModel())[0]
-    with monkeypatch.context() as m:
-        m.setattr("tiny_harness.tools.read._PdfReader._max_total_image_bytes", len(images[0][1]) + 1)
-        assert "rendered pages exceed" in dispatch([("read", {"path": "fig.pdf", "pages": "1,2", "render": True})], sandbox, [Read], VisionModel())[0]
-    with monkeypatch.context() as m:
-        m.setattr("tiny_harness.tools.read._PdfReader._max_pdf_text_bytes", 4)
-        assert "extracted text exceeds 4 bytes" in dispatch([("read", {"path": "fig.pdf", "pages": "1"})], sandbox, [Read])[0]
-    with monkeypatch.context() as m:
-        m.setattr("tiny_harness.tools.read._PdfReader._max_pdf_text_bytes", 6)
-        assert dispatch([("read", {"path": "fig.pdf", "pages": "1"})], sandbox, [Read]) == ["--- page 1 of 5 ---\nPage 1"]
 
 
-def test_read_pdf_render_bounds_and_multimodal_compatibility(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture) -> None:
-    (tmp_path / "fig.pdf").write_bytes(make_pdf(["Page 1", "Page 2", "Page 3", "Page 4", "Page 5"], draw_box=True))
-    sandbox = Sandbox(tmp_path)
-    assert dispatch([("read", {"path": "fig.pdf", "pages": "1", "render": True})], sandbox, [Read]) == ["error: rendered PDF pages require a multimodal model; omit render to read extracted text"]
-    assert dispatch([("read", {"path": "fig.pdf", "pages": "1", "render": True})], sandbox, [Read], _TextOnlyModel()) == ["error: rendered PDF pages require a multimodal model; omit render to read extracted text"]
-    assert "at most 4 pages" in dispatch([("read", {"path": "fig.pdf", "render": True})], sandbox, [Read], VisionModel())[0]
-    before = sorted(p.name for p in tmp_path.iterdir())
-    exec_spy = mocker.spy(sandbox, "_execute")
-    [(text, images)] = dispatch([("read", {"path": "fig.pdf", "pages": "1,3", "render": True})], sandbox, [Read], VisionModel())
-    calls = exec_spy.call_args_list
-    assert calls[0].args[0][0] == "head" and {c.args[0][0] for c in calls[1:]} == {"pdfinfo", "pdftotext", "pdftoppm"}
-    assert all(c.kwargs["stdin"] == (tmp_path / "fig.pdf").read_bytes() for c in calls[1:]) and sorted(p.name for p in tmp_path.iterdir()) == before
-    assert text == "--- page 1 of 5 ---\nPage 1\n\n--- page 3 of 5 ---\nPage 3" and [label for label, _ in images] == ["fig.pdf page 1 of 5", "fig.pdf page 3 of 5"]
-    for _, png in images:
-        assert png.startswith(b"\x89PNG\r\n\x1a\n")
-        with Image.open(io.BytesIO(png)) as img:
-            assert img.format == "PNG" and img.size[0] > 0 and img.size[1] > 0
-    _assert_pdf_render_caps(sandbox, monkeypatch, images)
+def test_read_treats_pdf_as_generic_file_and_rejects_pdf_options(tmp_path: Path) -> None:
+    (tmp_path / "blob").write_bytes(b"x = 1\n\xff\n")
+    assert call(("read", {"path": "blob"}), tmp_path) == "error: blob is not UTF-8"
+    (tmp_path / "doc.pdf").write_bytes(b"%PDF-1.4\n\xff\n")
+    assert call(("read", {"path": "doc.pdf"}), tmp_path) == "error: doc.pdf is not UTF-8"
+    (tmp_path / "plain.pdf").write_text("line1\nline2\n")
+    assert call(("read", {"path": "plain.pdf"}), tmp_path) == "line1\nline2"
+    assert "pages: Unexpected keyword argument" in call(("read", {"path": "plain.pdf", "pages": "1"}), tmp_path)
+    assert "render: Unexpected keyword argument" in call(("read", {"path": "plain.pdf", "render": True}), tmp_path)
 
 
-def _assert_pdf_render_limits_and_ihdr(tmp_path: Path, sandbox: Sandbox, base: bytes, mocker: MockerFixture) -> None:
-    for name, data in (("unit.pdf", make_pdf(["Scaled"], draw_box=True, mediabox=(0, 0, 200, 100), user_unit=10)), ("u1000.pdf", make_pdf(["Scaled"], draw_box=True, mediabox=(0, 0, 200, 100), user_unit=1000)), ("dup.pdf", mutate_pdf(base, b"/MediaBox [ 0 0 200 100 ]", b"/MediaBox [0 0 10000 10000] /MediaBox [0 0 100 100]"))):
-        (tmp_path / name).write_bytes(data)
-        [(_, images)] = dispatch([("read", {"path": name, "render": True})], sandbox, [Read], VisionModel())
-        assert len(images) == 1
-        with Image.open(io.BytesIO(images[0][1])) as img:
-            assert max(img.size) <= 1537
-    (tmp_path / "long_info.pdf").write_bytes(mutate_pdf(base, b"trailer << ", b"trailer << /Info << /Title (Page 1 size: 1.2.3 x 1 pts\n" + b"a" * 70000 + b") >> "))
-    [(_, images)] = dispatch([("read", {"path": "long_info.pdf", "render": True})], sandbox, [Read], VisionModel())
-    assert len(images) == 1
-    assert call(("read", {"path": "ok.pdf", "pages": ",".join(["1"] * 35000)}), tmp_path) == "--- page 1 of 1 ---\nHello"
-    spy = mocker.spy(sandbox, "_execute")
-    for bad in ("", "bad", "3-1"):
-        assert dispatch([("read", {"path": "ok.pdf", "pages": bad})], sandbox, [Read])[0].startswith("error:")
-    assert spy.call_count == 0
-    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 2000, 2000) + b"\x08\x02\x00\x00\x00"
-    outputs = {"head": base, "pdfinfo": b"Pages: 1\nPage    1 size: 200 x 100 pts\n", "pdftotext": b"hi\n\x0c"}
-    mocker.patch.object(sandbox, "_execute", new=lambda argv, *_, **__: (0, outputs[argv[0]]))
-    for png, error in ((fake_png, "pixel limit"), (b"warn", "did not produce a PNG")):
-        outputs["pdftoppm"] = png
-        assert error in dispatch([("read", {"path": "ok.pdf", "render": True})], sandbox, [Read], VisionModel())[0]
-
-
-def test_read_pdf_blocks_host_subprocess_and_malformed_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture) -> None:
-    sandbox = Sandbox(tmp_path)
-    base = make_pdf(["Hello"])
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    marker = tmp_path / "jbig2_ran"
-    fake = bin_dir / "jbig2dec"
-    fake.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n")
-    fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    (tmp_path / "jbig2.pdf").write_bytes(mutate_pdf(base, b"<< /Length ", b"<< /Filter /JBIG2Decode /Length "))
-    assert call(("read", {"path": "jbig2.pdf"}), tmp_path) == "--- page 1 of 1 ---\n[no extractable text]" and not marker.exists()
-    (tmp_path / "no_pages.pdf").write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nxref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer << /Size 2 /Root 1 0 R >>\nstartxref\n50\n%%EOF\n")
-    assert call(("read", {"path": "no_pages.pdf"}), tmp_path).startswith("error: no_pages.pdf is not a valid PDF")
-    (tmp_path / "ok.pdf").write_bytes(base)
-    assert call(("read", {"path": "ok.pdf", "pages": "9" * 4301}), tmp_path).startswith("error: invalid page selection")
-    (tmp_path / "thin.pdf").write_bytes(make_pdf(["Thin"], mediabox=(0, 0, 10, 3000)))
-    assert "aspect ratio" in dispatch([("read", {"path": "thin.pdf", "render": True})], sandbox, [Read], VisionModel())[0]
-    _assert_pdf_render_limits_and_ihdr(tmp_path, sandbox, base, mocker)
-
-
-def _build_large_greek_pdf() -> bytes:
-    cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /G def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <03B1> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end"
-    chunk = b"(" + b"A" * 1000 + b") Tj 0 -1 Td\n"
-    stream = b"BT /F1 12 Tf 10 70 Td\n" + chunk * 15 + b"ET"
-    objs: list[bytes] = [b"<< /Type /Catalog /Pages 2 0 R >>", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 4 0 R >>", b"<< /Length " + str(len(cmap)).encode() + b" >>\nstream\n" + cmap + b"\nendstream", b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"]
-    page_ids: list[int] = []
-    for _ in range(20):
-        page_ids.append(len(objs) + 1)
-        objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>")
-    objs[1] = b"<< /Type /Pages /Kids [" + " ".join(f"{p} 0 R" for p in page_ids).encode() + b"] /Count 20 >>"
-    greek = bytearray(b"%PDF-1.4\n")
-    for i, body in enumerate(objs, 1):
-        greek.extend(f"{i} 0 obj\n".encode() + body + b"\nendobj\n")
-    greek.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\n%%EOF\n".encode())
-    return bytes(greek)
-
-
-def test_read_pdf_handles_large_unicode_stderr_flood_and_metadata_spoofing(tmp_path: Path) -> None:
-    (tmp_path / "greek.pdf").write_bytes(_build_large_greek_pdf())
-    res = call(("read", {"path": "greek.pdf"}), tmp_path)
-    assert res.startswith("--- page 1 of 20 ---\n\u03b1") and "error:" not in res
-    flood_stream = b"BT " + b"UnknownOp " * 3000 + b"ET"
-    flood = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >> endobj\n4 0 obj << /Length " + str(len(flood_stream)).encode() + b" >>\nstream\n" + flood_stream + b"\nendstream\nendobj\ntrailer << /Size 5 /Root 1 0 R >>\n%%EOF\n"
-    (tmp_path / "stderr_flood.pdf").write_bytes(flood)
-    t0 = time.monotonic()
-    assert call(("read", {"path": "stderr_flood.pdf"}), tmp_path) == "--- page 1 of 1 ---\n[no extractable text]"
-    assert time.monotonic() - t0 < 15
-    two = make_pdf(["First", "Second"])
-    for name, spoof in (("spoof_enc.pdf", b"My Paper\nEncrypted: yes"), ("spoof_pages.pdf", b"My Paper\nPages: 1")):
-        (tmp_path / name).write_bytes(mutate_pdf(two, b"trailer << ", b"trailer << /Info << /Title (" + spoof + b") >> "))
-        assert call(("read", {"path": name}), tmp_path) == "--- page 1 of 2 ---\nFirst\n\n--- page 2 of 2 ---\nSecond"
-        assert call(("read", {"path": name, "pages": "2"}), tmp_path) == "--- page 2 of 2 ---\nSecond"
-
-
-@pytest.mark.parametrize("argument", ["record_read", "number_pdf_lines", "pdf_bytes"])
-def test_read_callbacks_are_private_and_per_call(tmp_path: Path, argument: str) -> None:
+def test_read_callbacks_are_private_and_per_call(tmp_path: Path) -> None:
     (tmp_path / "paper.txt").write_text("a\nb\nc")
     sandbox = Sandbox(tmp_path)
     record = Mock()
     read = ("read", {"path": "paper.txt", "offset": 2})
-    forged = ("read", {"path": "paper.txt", argument: None})
+    forged = ("read", {"path": "paper.txt", "record_read": None})
     skipped, error = _dispatch_read([read, forged], sandbox, [Read], {"record_read": record})
-    assert "skipped" in skipped and argument in error
+    assert "skipped" in skipped and "record_read" in error
     record.assert_not_called()
     assert _dispatch_read([read], sandbox, [Read], {"record_read": record}) == ["b\nc"]
     assert dispatch([read], sandbox, [Read]) == ["b\nc"]
@@ -994,9 +801,9 @@ def test_read_callbacks_are_private_and_per_call(tmp_path: Path, argument: str) 
 
 
 def test_read_callback_names_are_public_elsewhere(tmp_path: Path) -> None:
-    calls = [(tool.name, {"record_read": "on", "number_pdf_lines": "off"}) for tool in (OtherTool, OtherAgent, PublicRead)]
+    calls = [(tool.name, {"record_read": "on"}) for tool in (OtherTool, OtherAgent, PublicRead)]
     calls.append((OtherRead.name, {"path": "file"}))
-    assert _dispatch_read(calls, Sandbox(tmp_path), [OtherTool, OtherAgent, PublicRead, OtherRead], {"record_read": Mock(), "number_pdf_lines": True}) == ["onoff", "onoff", "onoff", "file"]
+    assert _dispatch_read(calls, Sandbox(tmp_path), [OtherTool, OtherAgent, PublicRead, OtherRead], {"record_read": Mock()}) == ["on", "on", "on", "file"]
 
 
 def test_dispatch_preserves_unrelated_report_fields(tmp_path: Path) -> None:

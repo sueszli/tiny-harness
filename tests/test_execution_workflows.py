@@ -1,12 +1,10 @@
 import re
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.pdf_fixture import build_pdf
 from tests.report_checks import assert_consecutive
 from tiny_harness.llms.model import Reply
 from tiny_harness.main import ExecutionLoop
@@ -58,18 +56,6 @@ def test_dispatch_rejects_empty_calls_for_every_registered_tool() -> None:
             assert error.split(": ")[1] in schema["required"], (tool.name, error)
             checked.append(tool.name)
     assert checked == "bash compact compile_lean compile_velvet edit eval_lean eval_velvet lean_author lean_prover read velvet_author verify_lean_defs verify_lean_theorem verify_velvet write".split()
-
-
-@pytest.mark.usefixtures("tmp_cwd")
-def test_pdf_read_returns_text_and_matching_page_image() -> None:
-    with Sandbox(temporary=True) as sandbox:
-        (sandbox.cwd / "paper.pdf").write_bytes(build_pdf(["Other page", "Selected page"]))
-        calls = [("read", {"path": "paper.pdf", "pages": "2", "render": True}), ("read", {"path": "paper.pdf", "pages": "3"})]
-        (step,) = ExecutionLoop(SimpleNamespace(supports_images=True), calls, sandbox)
-    (text, ((label, image),)), error = step.batch_outputs
-    assert step.outputs == [text, error] and "Other page" not in text
-    assert image.startswith(b"\x89PNG\r\n\x1a\n")
-    assert_consecutive("\n".join([text, label, error]), "--- page 2 of 2 ---", "Selected page", "paper.pdf page 2 of 2", "error: page selection '3' is out of range 1-2")
 
 
 @pytest.mark.usefixtures("tmp_cwd")

@@ -115,14 +115,14 @@ class ExecutionLoop:
             return f"error: {name} failed: {ExecutionLoop._clip_output(repr(e))}"
 
     @staticmethod
-    def _call_tools(calls: list[_Call], sandbox: Sandbox, tools: Collection[type[Tool]], model: object = None, *, record_read: Read.RecordRead | None = None, number_pdf_lines: bool = False) -> list[_Output]:
+    def _call_tools(calls: list[_Call], sandbox: Sandbox, tools: Collection[type[Tool]], model: object = None, *, record_read: Read.RecordRead | None = None) -> list[_Output]:
         offered = {tool.name: tool for tool in tools}
         actions: list[Callable[[], object]] = []
         for i, (name, arguments) in enumerate(calls):
             try:
                 assert name in offered, f"tool {name!r} was not offered"
                 assert name != "compact" or len(calls) == 1, "call compact alone"
-                actions.append(ExecutionLoop._bind(offered[name], arguments, sandbox, model, record_read=record_read, number_pdf_lines=number_pdf_lines))
+                actions.append(ExecutionLoop._bind(offered[name], arguments, sandbox, model, record_read=record_read))
             except AssertionError as e:
                 outputs: list[ExecutionLoop._Output] = [f"error: skipped because call {i + 1} was denied"] * len(calls)
                 outputs[i] = f"error: {ExecutionLoop._clip_output(str(e))}"
@@ -150,22 +150,22 @@ class ExecutionLoop:
             assistant.update(content="", reasoning="", tokens=reply.usage["prompt_tokens"])
         return step, [*messages, assistant, {"role": "tool", "content": err}]
 
-    def __new__(cls, model: Model | None, task: str | list[_Call], sandbox: Sandbox, max_steps: int = 100, tools: Collection[type[Tool]] = discover_tools(), system_prompt: str | None = None, *, record_read: Read.RecordRead | None = None, number_pdf_lines: bool = False) -> Iterator[_Step]:
+    def __new__(cls, model: Model | None, task: str | list[_Call], sandbox: Sandbox, max_steps: int = 100, tools: Collection[type[Tool]] = discover_tools(), system_prompt: str | None = None, *, record_read: Read.RecordRead | None = None) -> Iterator[_Step]:
         if max_steps <= 0:
             yield _Step(Reply(), [], f"stopped after {max_steps} steps")
             return
         if isinstance(task, list):
-            outputs = cls._call_tools(task, sandbox, tools, model, record_read=record_read, number_pdf_lines=number_pdf_lines)
+            outputs = cls._call_tools(task, sandbox, tools, model, record_read=record_read)
             yield _Step(Reply(calls=task), [item if isinstance(item, str) else item[0] for item in outputs], batch_outputs=outputs)
             return
         assert model is not None, "text tasks require a model"
         specs = [tool.spec for tool in tools]
         if system_prompt is None:
-            system_prompt = "You are an expert coding assistant. You work in the current directory and help by reading files, running commands, editing code and writing new files.\n\nGuidelines:\n- The last message of each turn ends with context: N of M tokens, counted at the previous turn. Past M, your last reply or its results are dropped\n- Be concise in your responses\n- Text reads and edits are capped at 10 MiB, PDF reads at 32 MB, returned tool output at 30,000 characters, and each file written on disk at 64 MiB\n- Do not install packages. Name missing ones in your final answer\n- No git config or history rewrites. Local commits are fine\n- A rejected batch ran none of its calls. Change your approach, do not work around it, and report it if it blocks the task"
+            system_prompt = "You are an expert coding assistant. You work in the current directory and help by reading files, running commands, editing code and writing new files.\n\nGuidelines:\n- The last message of each turn ends with context: N of M tokens, counted at the previous turn. Past M, your last reply or its results are dropped\n- Be concise in your responses\n- Text reads and edits are capped at 10 MiB, returned tool output at 30,000 characters, and each file written on disk at 64 MiB\n- Do not install packages. Name missing ones in your final answer\n- No git config or history rewrites. Local commits are fine\n- A rejected batch ran none of its calls. Change your approach, do not work around it, and report it if it blocks the task"
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": task}]
         for _ in range(max_steps):
             reply, err = model(messages, specs)
-            step, messages = cls._update_history(messages, reply, err, [] if err else cls._call_tools(reply.calls, sandbox, tools, model, record_read=record_read, number_pdf_lines=number_pdf_lines), tools)
+            step, messages = cls._update_history(messages, reply, err, [] if err else cls._call_tools(reply.calls, sandbox, tools, model, record_read=record_read), tools)
             yield step
             if step.error or not step.outputs:
                 return
