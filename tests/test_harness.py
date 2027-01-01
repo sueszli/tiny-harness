@@ -850,10 +850,10 @@ def test_none_is_not_a_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_prompt_constructor_prompt(monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture) -> None:
-    initial, requests = mock_openai(monkeypatch, [openai_payload(text=json.dumps({"content": "ok", "calls": []})) | {"model": openai_mod.OpenaiAstraLow.default_model}])
+    initial, requests = mock_openai(monkeypatch, [openai_payload(text=json.dumps({"content": "ok", "calls": []})) | {"model": "gpt-6.3-astra"}])
     initial.__exit__()
     close_spy = mocker.spy(Openai, "__exit__")
-    reply, error = openai_mod.OpenaiAstraLow("hi")
+    reply, error = Openai("hi", model="gpt-6.3-astra", reasoning_effort="low")
     assert error is None and json.loads(reply.content) == {"content": "ok", "calls": []}
     assert len(requests) == 1 and '{"role": "user", "content": "hi"}' in requests[0][2]["input"]
     assert close_spy.call_count == 1 and close_spy.call_args.args[0].closed
@@ -863,12 +863,12 @@ def test_prompt_constructor_prompt(monkeypatch: pytest.MonkeyPatch, mocker: Mock
 
     monkeypatch.setattr(Openai, "__call__", fail)
     with pytest.raises(AssertionError, match="generation failed"):
-        openai_mod.OpenaiAstraLow("hi")
+        Openai("hi", model="gpt-6.3-astra", reasoning_effort="low")
     assert close_spy.call_count == 2 and close_spy.call_args.args[0].closed
 
     monkeypatch.setattr(Openai, "__call__", Mock(side_effect=RuntimeError("generation failed")))
     with pytest.raises(RuntimeError, match="generation failed"):
-        openai_mod.OpenaiAstraLow("hi")
+        Openai("hi", model="gpt-6.3-astra", reasoning_effort="low")
     assert close_spy.call_count == 3 and close_spy.call_args.args[0].closed
 
 
@@ -1129,29 +1129,22 @@ def test_openai_env_reasoning_effort_precedence_and_options(monkeypatch: pytest.
     assert requests[3][2]["reasoning"] == {"effort": "medium"}
 
 
-def test_openai_astra_low_compat_and_instance_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_openai_pinned_env_and_instance_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     done = json.dumps({"content": "Done.", "calls": []})
     requests = _patch_openai(monkeypatch, [openai_payload(text=done) | {"model": "gpt-6.3-astra-2026-05-01"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}, openai_payload(text=done) | {"model": "other-model"}, openai_payload(text=done) | {"model": "gpt-6.3-astra"}])
     monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1-mini")
     monkeypatch.setenv("OPENAI_REASONING_EFFORT", "bogus")
-    assert openai_mod.OpenaiAstraLow.default_model == "gpt-6.3-astra" and openai_mod.OpenaiAstraLow.reasoning_effort == "low"
-    for bad in ({"model": "gpt-5.4"}, {"model": "gpt-6.3-astra"}, {"reasoning_effort": "high"}, {"reasoning_effort": "low"}):
-        with pytest.raises(AssertionError, match="pinned OpenAI preset"):
-            openai_mod.OpenaiAstraLow(**cast(Any, bad))
-    with pytest.raises(AssertionError, match="pinned OpenAI preset"):
-        openai_mod.OpenaiAstraLow("hi", reasoning_effort="high")
     log: list[dict[str, Any]] = []
-    with openai_mod.OpenaiAstraLow(max_output_tokens=2048, sample_log=log) as preset, Openai(model="gpt-6.3-astra", reasoning_effort="high", max_output_tokens=1024, sample_log=log) as high, Openai(model="gpt-6.3-astra", sample_log=log) as default_effort:
+    with Openai(model="gpt-6.3-astra", reasoning_effort="low", max_output_tokens=2048, sample_log=log) as low, Openai(model="gpt-6.3-astra", reasoning_effort="high", max_output_tokens=1024, sample_log=log) as high, Openai(model="gpt-6.3-astra", sample_log=log) as default_effort:
         monkeypatch.delenv("OPENAI_MODEL")
         monkeypatch.delenv("OPENAI_REASONING_EFFORT")
         with Openai(sample_log=log) as unpinned:
-            assert preset([{"role": "user", "content": "hi"}], [])[1] is None and high([{"role": "user", "content": "hi"}], [])[1] is None and default_effort([{"role": "user", "content": "hi"}], [])[1] is None and unpinned([{"role": "user", "content": "hi"}], [])[1] is None and preset([{"role": "user", "content": "hi"}], [])[1] is None
+            assert low([{"role": "user", "content": "hi"}], [])[1] is None and high([{"role": "user", "content": "hi"}], [])[1] is None and default_effort([{"role": "user", "content": "hi"}], [])[1] is None and unpinned([{"role": "user", "content": "hi"}], [])[1] is None and low([{"role": "user", "content": "hi"}], [])[1] is None
     assert [url for url, _, _ in requests] == ["https://api.openai.com/v1/responses", "https://api.openai.com/v1/responses", "https://api.openai.com/v1/responses", "https://proxy.example/v1/responses", "https://api.openai.com/v1/responses"]
     assert [body.get("reasoning") for _, _, body in requests] == [{"effort": "low"}, {"effort": "high"}, None, {"effort": "xhigh"}, {"effort": "low"}]
     assert [body.get("max_output_tokens") for _, _, body in requests] == [2048, 1024, 32768, 32768, 2048]
-    assert [entry["reasoning_effort"] for entry in log] == ["low", "high", None, "xhigh", "low"]
-    assert Openai.default_model == "gpt-5.4" and openai_mod.OpenaiAstraLow.default_model == "gpt-6.3-astra" and openai_mod.OpenaiAstraLow.reasoning_effort == "low"
+    assert [entry["reasoning_effort"] for entry in log] == ["low", "high", None, "xhigh", "low"] and Openai.default_model == "gpt-5.4"
 
 
 def test_main_imports_at_top() -> None:
@@ -1252,14 +1245,14 @@ def test_custom_system_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert [(name, model.seen[0][0]["content"]) for name, model in seen_cli] == [(name, expected) for _, name, expected in cases]
 
 
-@pytest.mark.parametrize("provider", [Reply, Model, HarnessWrapper, Openai, openai_mod.OpenaiAstraLow, VLLM, Qwen9B, Qwen27B, Goedel8B])
+@pytest.mark.parametrize("provider", [Reply, Model, HarnessWrapper, Openai, VLLM, Qwen9B, Qwen27B, Goedel8B])
 def test_model_methods_are_private(provider: type[object]) -> None:
     assert not {name for name, value in vars(provider).items() if not name.startswith("_") and (isfunction(value) or isinstance(value, (staticmethod, classmethod)))}
 
 
 def test_llm_modules_have_no_public_functions_or_wrapper_classes() -> None:
     assert {name for name, value in vars(model_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == model_mod.__name__} == {"Reply", "Model", "HarnessWrapper"}
-    assert {name for name, value in vars(openai_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == openai_mod.__name__} == {"Openai", "OpenaiAstraLow"}
+    assert {name for name, value in vars(openai_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == openai_mod.__name__} == {"Openai"}
     assert {name for name, value in vars(vllm_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == vllm_mod.__name__} == {"VLLM", "Qwen9B", "Qwen27B", "Goedel8B"}
     llm_files = sorted((Path(__file__).parents[1] / "tiny_harness/llms").glob("*.py"))
     assert llm_files
