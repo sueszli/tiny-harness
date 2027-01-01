@@ -16,8 +16,8 @@ from PIL import Image, ImageDraw
 
 from tests import e2e_ocr
 from tests.test_harness import fake_cli, mock_openai, openai_payload
-from tiny_harness.llms.claude import ClaudeHaiku
-from tiny_harness.llms.codex import CodexSol
+from tiny_harness.llms.claude import Claude
+from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import Model, Reply
 from tiny_harness.tools.tool import discover_tools
 from tiny_harness.utils import ocr
@@ -306,7 +306,7 @@ def test_targeted_review_corrects_bound_with_openai_and_preserves_rest(tmp_path:
     assert sent_imgs[0].getpixel((30, 30)) == (200, 30, 30) and sent_imgs[1].getpixel((50, 50)) == (30, 160, 40)
 
 
-def test_targeted_review_with_codex_sol_sends_real_pngs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_targeted_review_with_codex_sends_real_pngs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf = tmp_path / "codex_paper.pdf"
     pages = _make_real_pdf(pdf)
     fake_pdfium, _ = _fake_pypdfium2(pages, page_width=60.0)
@@ -314,7 +314,7 @@ def test_targeted_review_with_codex_sol_sends_real_pngs(tmp_path: Path, monkeypa
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
     locate_reply = json.dumps({"status": "found", "target_block_ids": ["p2b1"], "context_block_ids": ["p1b2"], "reason": "matched"})
     verify_reply = json.dumps({"status": "ok", "edits": [{"block_id": "p2b1", "old_text": "|k| < N", "new_text": "|k| ≤ N"}], "notes": "fixed"})
-    codex, runs = fake_cli(tmp_path, monkeypatch, CodexSol, [locate_reply, verify_reply])
+    codex, runs = fake_cli(tmp_path, monkeypatch, Codex, [locate_reply, verify_reply], model="gpt-6.2-sol")
     out = PdfOcr(pdf, tmp_path / "codex.md", reviewer=codex, review_prompt="Formalize Theorem 2")
     assert "|k| ≤ N" in out.read_text(encoding="utf-8") and len(runs) == 2
     assert "--image" not in runs[0][0]
@@ -355,7 +355,7 @@ def test_targeted_review_unchanged_and_validation_errors_before_ocr(tmp_path: Pa
     for rev, prompt, match in bad_cases:
         with pytest.raises(AssertionError, match=match):
             PdfOcr(pdf, out, reviewer=rev, review_prompt=prompt)
-    claude, _ = fake_cli(tmp_path, monkeypatch, ClaudeHaiku, [])
+    claude, _ = fake_cli(tmp_path, monkeypatch, Claude, [])
     with pytest.raises(AssertionError, match="does not support images"):
         PdfOcr(pdf, out, reviewer=claude, review_prompt="Theorem 2")
     assert init_calls == [] and out.read_text(encoding="utf-8") == "KEEP EXISTING\n"

@@ -9,11 +9,11 @@ from unittest.mock import patch
 import pytest
 
 from tests.cli_guard import register_stub
-from tiny_harness.llms.antigravity import Antigravity, AntigravityNeonMedium
-from tiny_harness.llms.claude import Claude, ClaudeSonnet
-from tiny_harness.llms.codex import Codex, CodexSol
+from tiny_harness.llms.antigravity import Antigravity
+from tiny_harness.llms.claude import Claude
+from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper
-from tiny_harness.llms.pi import Pi, PiAstraLow
+from tiny_harness.llms.pi import Pi
 
 
 def _setup_isolated_stub_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,13 +57,13 @@ def _assert_isolation_record(record: Path, cfg: Path, cls: type[HarnessWrapper],
     assert not ({"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "GIT_DIR"} & set(env))
     assert env["GIT_CEILING_DIRECTORIES"] == str(cwd.parent) and env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
     expected = {f"{rel_dir}/auth.json": str(cfg / "auth.json")}
-    if cls is PiAstraLow:
+    if cls is Pi:
         expected[f"{rel_dir}/models.json"] = "regular"
     assert seen["found"] == expected
 
 
-@pytest.mark.parametrize(("cls", "env_var", "rel_dir"), [(PiAstraLow, "PI_CODING_AGENT_DIR", ".pi/agent"), (CodexSol, "CODEX_HOME", ".codex")])
-def test_isolates_env_home_git_and_links_only_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], env_var: str, rel_dir: str) -> None:
+@pytest.mark.parametrize(("cls", "model_id", "env_var", "rel_dir"), [(Pi, "gpt-6.3-astra", "PI_CODING_AGENT_DIR", ".pi/agent"), (Codex, "gpt-6.2-sol", "CODEX_HOME", ".codex")])
+def test_isolates_env_home_git_and_links_only_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], model_id: str, env_var: str, rel_dir: str) -> None:
     _setup_isolated_stub_env(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     cfg = _seed_host_cfg(tmp_path, monkeypatch, cls, env_var)
@@ -74,17 +74,17 @@ def test_isolates_env_home_git_and_links_only_auth(tmp_path: Path, monkeypatch: 
         home = Path(os.environ["HOME"])
         state = Path(os.environ[{env_var!r}])
         assert state == home / {rel_dir!r}
-        if {cls is PiAstraLow}:
+        if {cls is Pi}:
             catalog = state / "models.json"
             assert not catalog.is_symlink()
-            assert json.loads(catalog.read_text())["providers"]["openai"]["models"][0]["id"] == {cls.model_name!r}
+            assert json.loads(catalog.read_text())["providers"]["openai"]["models"][0]["id"] == {model_id!r}
         found = {{str(p.relative_to(home)): os.readlink(p) if p.is_symlink() else "regular" for p in home.rglob("*") if p.is_symlink() or p.is_file()}}
         Path({str(record)!r}).write_text(json.dumps({{"cwd": os.getcwd(), "env": dict(os.environ), "found": found}}))
         sys.exit(7)
     """)
     _install_stub(tmp_path, cls.binary, body)
     with pytest.raises(AssertionError, match=f"{cls.binary} failed"):
-        cls()([{"role": "user", "content": "hello"}])
+        cls(model=model_id)([{"role": "user", "content": "hello"}])
     _assert_isolation_record(record, cfg, cls, rel_dir)
 
 
@@ -93,7 +93,7 @@ def test_absolute_path_does_not_require_cwd(tmp_path: Path, monkeypatch: pytest.
     _install_stub(tmp_path, "pi", "import os, sys; sys.exit(os.environ['PATH'])")
     monkeypatch.setenv("PATH", f"{tmp_path}/bin:")
     with patch.object(os, "getcwd", side_effect=FileNotFoundError), pytest.raises(AssertionError) as caught:
-        PiAstraLow()([{"role": "user", "content": "hello"}])
+        Pi()([{"role": "user", "content": "hello"}])
     assert str(caught.value).splitlines()[0] == f"pi failed: {tmp_path}/bin"
 
 
@@ -103,7 +103,7 @@ def test_path_preserves_parent_traversal(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", "missing/../bin:./bin:/absolute/./bin")
     with pytest.raises(AssertionError) as caught:
-        PiAstraLow()([{"role": "user", "content": "hello"}])
+        Pi()([{"role": "user", "content": "hello"}])
     assert str(caught.value).splitlines()[0] == f"pi failed: {tmp_path}/missing/../bin:{tmp_path}/bin:/absolute/./bin"
 
 
@@ -115,13 +115,13 @@ def test_relative_path_survives_isolation(tmp_path: Path, monkeypatch: pytest.Mo
     for path in ("./" * 2044 + "bin", "./bin"):
         monkeypatch.setenv("PATH", path)
         with pytest.raises(AssertionError, match="pi failed"):
-            PiAstraLow()([{"role": "user", "content": "hello"}])
+            Pi()([{"role": "user", "content": "hello"}])
     (tmp_path / "bin/pi").write_text("#!/usr/bin/env python\nimport sys; sys.exit(7)\n")
     with pytest.raises(AssertionError, match="pi failed"):
-        PiAstraLow()([{"role": "user", "content": "hello"}])
+        Pi()([{"role": "user", "content": "hello"}])
 
 
-@pytest.mark.parametrize("cls", [AntigravityNeonMedium, ClaudeSonnet, CodexSol, PiAstraLow])
+@pytest.mark.parametrize("cls", [Antigravity, Claude, Codex, Pi])
 def test_unregistered_cli_never_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper]) -> None:
     binary = tmp_path / cls.binary
     binary.write_text("#!/bin/sh\nexit 1\n")

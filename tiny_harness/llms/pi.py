@@ -9,15 +9,19 @@ from boltons.iterutils import research
 from tiny_harness.llms.model import HarnessWrapper, Reply
 
 
-class Pi(HarnessWrapper, abstract=True):
+class Pi(HarnessWrapper):
     binary = "pi"
+    default_model = "gpt-6.3-astra"
+    default_reasoning_effort = "low"
+    context_window = 272000
+    _context_windows: ClassVar[dict[str, int]] = {"gpt-6.3-astra": 1_050_000}
+    _reserves: ClassVar[dict[str, int]] = {"gpt-6.3-astra": 128_000}
     _provider = "openai"
-    _thinking = "low"
     _input_limit = 16 * 1024 * 1024
     auth_env = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
     _supports_schema = False
     _usage_key: ClassVar[str] = "output"
-    _catalog: tuple[str, str] | None = None
+    _catalogs: ClassVar[dict[tuple[str, str], tuple[str, str]]] = {("openai", "gpt-6.3-astra"): ("openai-responses", "https://api.openai.com/v1")}
     _state_spec = (".pi/agent", ("PI_CODING_AGENT_DIR",), "auth.json")
 
     @staticmethod
@@ -75,15 +79,16 @@ class Pi(HarnessWrapper, abstract=True):
 
     @override
     def _state_env(self, home: Path) -> tuple[dict[str, str], list[tuple[str, tuple[str, ...], str, Path]]]:
-        if self._catalog is not None:
-            api, base_url = self._catalog
-            model = {"id": self.model_name, "reasoning": True, "contextWindow": self.context_window, "maxTokens": self.reserve}
+        if (catalog := self._catalogs.get((self._provider, self.model))) is not None:
+            api, base_url = catalog
+            model = {"id": self.model, "reasoning": True, "contextWindow": self.context_window, "maxTokens": self.reserve}
             (home / ".pi" / "agent" / "models.json").write_text(json.dumps({"providers": {self._provider: {"api": api, "baseUrl": base_url, "models": [model]}}}))
         return {}, []
 
     @override
     def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:
-        return [self.binary, "-p", "--mode", "json", "--provider", self._provider, "--model", self.model_name, "--thinking", self._thinking, "--no-tools", "--no-extensions", "--no-mcp", "--no-session", "--no-skills", "--no-context-files", "--no-prompt-templates"], instructions
+        thinking = ["--thinking", self.reasoning_effort] if self.reasoning_effort is not None else []
+        return [self.binary, "-p", "--mode", "json", "--provider", self._provider, "--model", self.model, *thinking, "--no-tools", "--no-extensions", "--no-mcp", "--no-session", "--no-skills", "--no-context-files", "--no-prompt-templates"], instructions
 
     @override
     def _parse(self, events: list[dict[str, Any]], stdout: str, structured: bool = False) -> tuple[Reply, dict[str, Any] | None]:
@@ -107,10 +112,3 @@ class Pi(HarnessWrapper, abstract=True):
                     blocks[tag].append(block[tag])
         usage_event = None if cut and out.get("usage") is None else out
         return Reply("\n\n".join(blocks["thinking"]), "".join(blocks["text"]), [], {}, out.get("responseModel"), "length" if cut else None), usage_event
-
-
-class PiAstraLow(Pi):
-    model_name = "gpt-6.3-astra"
-    context_window = 1_050_000
-    reserve = 128_000
-    _catalog = ("openai-responses", "https://api.openai.com/v1")
