@@ -1,15 +1,25 @@
 import json
-from typing import Any, override
+from pathlib import Path
+from typing import Any, ClassVar, override
 
 from tiny_harness.llms.model import HarnessWrapper, Reply
 
 
 class Codex(HarnessWrapper, abstract=True):
+    supports_images: ClassVar[bool] = True
     binary = "codex"
     auth_env = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
     tools = ("apps", "browser_use", "browser_use_external", "computer_use", "goals", "hooks", "image_generation", "multi_agent", "plugins", "shell_tool", "sleep_tool", "tool_suggest", "unified_exec", "view_image")
     _items = ("reasoning", "agent_message", "todo_list", "error")
     _state_spec = (".codex", ("CODEX_HOME",), "auth.json")
+
+    @override
+    def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
+        if not images:
+            return command, instructions
+        flags = [arg for _, path in images for arg in ("--image", str(path))]
+        manifest = "\n".join(f"{index}. {label}" for index, (label, _) in enumerate(images, start=1))
+        return [*command[:-1], *flags, "--", command[-1]], f"{instructions}\n\nAttached images (in order):\n{manifest}"
 
     @override
     def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:

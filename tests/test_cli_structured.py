@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 import signal
@@ -12,6 +14,7 @@ from typing import Any, ClassVar
 
 import pytest
 import pytest_mock
+from PIL import Image
 
 from tests.cli_guard import register_stub
 from tiny_harness.llms.antigravity import Antigravity, AntigravityNeonMedium
@@ -487,3 +490,33 @@ def test_cli_rejects_late_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(os, "waitid", lambda *args: _delayed_waitid(waitid, clock, monkeypatch, *args))
     reply, error = AntigravityNeonMedium(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert error and "timed out" in error and not reply.content
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (24, 24), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_codex_attaches_ephemeral_png_images_and_enforces_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record, events = tmp_path / "codex_img.json", _codex_events('{"answer":"saw pngs"}')
+    stub = f"import base64, json, os, stat, sys\nfrom pathlib import Path\nargv = sys.argv[1:]\npaths = [argv[i + 1] for i, a in enumerate(argv) if a == '--image']\nfiles = [{{'path': p, 'mode': stat.S_IMODE(Path(p).stat().st_mode), 'data': base64.b64encode(Path(p).read_bytes()).decode('ascii')}} for p in paths]\nPath({str(record)!r}).write_text(json.dumps({{'argv': argv, 'cwd': os.getcwd(), 'home': os.environ['HOME'], 'tmpdir': os.environ['TMPDIR'], 'instructions': (Path.cwd() / 'instructions.md').read_text(encoding='utf-8'), 'files': files}}), encoding='utf-8')\nfor event in {events!r}:\n    print(json.dumps(event))\n"
+    _install_stub(tmp_path, monkeypatch, "codex", stub)
+    png1, png2, cli = _png_bytes((220, 30, 30)), _png_bytes((30, 80, 225)), CodexSol(timeout=5)
+    assert cli.supports_images is True
+    reply, err = cli([{"role": "user", "content": "inspect", "images": (("../../etc/passwd\n--evil", png1), ("page 2", png2))}], [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "saw pngs"}
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    argv, files = seen["argv"], seen["files"]
+    assert argv[-2:] == ["--", "Reply as your instructions say."] and len(files) == 2 and [item["mode"] for item in files] == [0o600, 0o600]
+    assert [base64.b64decode(item["data"]) for item in files] == [png1, png2] and [Path(item["path"]).name for item in files] == ["image-1.png", "image-2.png"]
+    assert all(Path(item["path"]).is_relative_to(Path(seen["tmpdir"])) and not Path(item["path"]).is_relative_to(Path(seen["cwd"])) and not Path(item["path"]).is_relative_to(Path(seen["home"])) and not Path(item["path"]).exists() for item in files)
+    assert "Attached images (in order):\n1. ../../etc/passwd\n--evil\n2. page 2" in seen["instructions"] and '"images"' not in seen["instructions"]
+    record.unlink()
+    _, bad_err = cli([{"role": "user", "content": "pdf", "images": (("doc", b"%PDF-1.4\n"),)}], [], response_grammar=_C.SCHEMA)
+    assert bad_err is not None and "invalid PNG image attachment" in bad_err and not record.exists()
+    _, count_err = cli([{"role": "user", "content": "many", "images": tuple((f"p{i}", png1) for i in range(17))}], [], response_grammar=_C.SCHEMA)
+    _, bytes_err = cli([{"role": "user", "content": "big", "images": (("big", png1 + b"0" * (20 << 20)),)}], [], response_grammar=_C.SCHEMA)
+    cli.max_prompt_tokens = 1500
+    _, tok_err = cli([{"role": "user", "content": "tok", "images": (("p1", png1),)}], [], response_grammar=_C.SCHEMA)
+    assert count_err == bytes_err == tok_err == CodexSol.context_full_error and not record.exists()

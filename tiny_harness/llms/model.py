@@ -258,6 +258,9 @@ class HarnessWrapper(Model, abstract=True):
     _usage_key: ClassVar[str] = "output_tokens"
     _grammar_parse_error: ClassVar[bool] = False
     _state_spec: ClassVar[tuple[str, tuple[str, ...], str] | None] = None
+    _image_tokens: ClassVar[int] = 2000
+    _max_images: ClassVar[int] = 16
+    _max_image_bytes: ClassVar[int] = 20 << 20
 
     def _stdout_bounds(self, instructions: str) -> tuple[int, Callable[[bytes], bytes]]:
         return self.max_output, bytes
@@ -399,13 +402,44 @@ class HarnessWrapper(Model, abstract=True):
         usage = self._cli_usage(usage_event) if usage_event is not None else reply.usage
         return Reply(reply.reasoning, reply.content, reply.calls, usage, reply.model, reply.error), self.cut_off_error if reply.error == "length" else None
 
-    def _execute_cli(self, instructions: str, schema: str | None) -> tuple[Reply, str | None]:
+    @staticmethod
+    def _collect_images(metered: list[dict[str, Any]]) -> tuple[tuple[str, bytes], ...]:
+        images: list[tuple[str, bytes]] = []
+        for message in metered:
+            for item in message.get("images", ()):
+                assert isinstance(item, tuple) and len(item) == 2, "invalid PNG image attachment"
+                label, png = item
+                assert isinstance(label, str) and isinstance(png, bytes) and png.startswith(b"\x89PNG\r\n\x1a\n"), "invalid PNG image attachment"
+                images.append((label, png))
+        return tuple(images)
+
+    @staticmethod
+    def _stage_images(tmpdir: Path, images: tuple[tuple[str, bytes], ...]) -> list[tuple[str, Path]]:
+        if not images:
+            return []
+        img_dir = tmpdir / "images"
+        img_dir.mkdir(mode=0o700)
+        staged: list[tuple[str, Path]] = []
+        for index, (label, png) in enumerate(images, start=1):
+            path = img_dir / f"image-{index}.png"
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(png)
+            staged.append((label, path))
+        return staged
+
+    def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
+        assert not images, f"{self.binary} does not support images"
+        return command, instructions
+
+    def _execute_cli(self, instructions: str, schema: str | None, images: tuple[tuple[str, bytes], ...] = ()) -> tuple[Reply, str | None]:
         assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
         with ExitStack() as stack:
             cwd, tmpdir, env = self._isolated(stack)
             command, stdin = self._command(str(cwd), instructions, schema)
+            command, final_instructions = self._attach_images(command, instructions, HarnessWrapper._stage_images(tmpdir, images))
             if stdin is None:
-                (cwd / "instructions.md").write_text(instructions)
+                (cwd / "instructions.md").write_text(final_instructions)
             if schema is not None and self._supports_schema:
                 (cwd / "schema.json").write_text(schema)
             stdin_arg: int | IO[bytes] = subprocess.DEVNULL
@@ -414,19 +448,21 @@ class HarnessWrapper(Model, abstract=True):
                 stdin_file.write(stdin.encode("utf-8"))
                 stdin_file.seek(0)
                 stdin_arg = stdin_file
-            code, out, err = self._run(stack, command, cwd, env, time.monotonic() + self.timeout, stdin=stdin_arg, bounds=self._stdout_bounds(instructions))
+            code, out, err = self._run(stack, command, cwd, env, time.monotonic() + self.timeout, stdin=stdin_arg, bounds=self._stdout_bounds(final_instructions))
         return self._finish_cli(code, out, err, schema is not None)
 
     @override
-    def _request(self, instructions: str, tokens: int, _metered: list[dict[str, Any]], response_grammar: dict[str, Any], /) -> tuple[Reply, str | None]:
+    def _request(self, instructions: str, tokens: int, metered: list[dict[str, Any]], response_grammar: dict[str, Any], /) -> tuple[Reply, str | None]:
         schema = json.dumps(response_grammar)
-        if tokens > self.max_prompt_tokens:
-            return Reply(usage={"prompt_tokens": tokens, "completion_tokens": 0}), self.context_full_error
         try:
-            reply, err = self._execute_cli(instructions, schema)
+            images = HarnessWrapper._collect_images(metered) if self.supports_images else ()
+            total = tokens + self._image_tokens * len(images)
+            if total > self.max_prompt_tokens or len(images) > self._max_images or sum(len(png) for _, png in images) > self._max_image_bytes:
+                return Reply(usage={"prompt_tokens": max(total, self.max_prompt_tokens + 1), "completion_tokens": 0}), self.context_full_error
+            reply, err = self._execute_cli(instructions, schema, images)
         except (AssertionError, jsonyx.JSONSyntaxError, ValueError, KeyError, TypeError, OSError, RecursionError) as e:
             return Reply(usage={"prompt_tokens": tokens, "completion_tokens": 0}), f"error: {str(e)[:1000]}"
-        usage = {"completion_tokens": 0, **reply.usage, "prompt_tokens": tokens}
+        usage = {"completion_tokens": 0, **reply.usage, "prompt_tokens": total}
         if err is not None and not err.startswith("error: "):
             err = f"error: {err[:1000]}"
         return Reply(reply.reasoning, reply.content, reply.calls, usage, reply.model, reply.error), err

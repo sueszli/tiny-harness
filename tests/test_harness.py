@@ -40,7 +40,7 @@ from tests.cli_guard import register_stub, stub_only_popen
 from tests.vllm_prompt import prompt_tokens
 from tiny_harness.llms.antigravity import Antigravity, AntigravityNeonLow
 from tiny_harness.llms.claude import Claude, ClaudeHaiku
-from tiny_harness.llms.codex import Codex, CodexLuna
+from tiny_harness.llms.codex import Codex, CodexAstra, CodexLuna, CodexSol, CodexTerra
 from tiny_harness.llms.model import HarnessWrapper, Model, Reply
 from tiny_harness.llms.openai import Openai
 from tiny_harness.llms.pi import Pi, PiAstraLow
@@ -1390,16 +1390,19 @@ def _assert_mm_engine_args_and_cli_grammar(tmp_path: Path, monkeypatch: pytest.M
     assert "images" not in json.loads(oai_gram_reqs[0][2]["input"][0]["content"][0]["text"].partition("\n\n")[2])[-1]
     oai_gram_413, oai_gram_413_err = oai_gram(tiny_msgs, [], response_grammar=schema)
     assert oai_gram_413_err == "error: context full. your last reply was dropped. call compact alone" and oai_gram_413.model is None
-    codex, _ = fake_cli(tmp_path, monkeypatch, CodexLuna, [done, '{"ok": true}'])
-    assert codex([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [])[1] is None
-    cli_gram_reply, cli_gram_err = codex([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [], response_grammar=schema)
+    codex, codex_runs = fake_cli(tmp_path, monkeypatch, CodexLuna, [done, '{"ok": true}'])
+    assert codex(tiny_msgs, [])[1] is None
+    cli_gram_reply, cli_gram_err = codex(tiny_msgs, [], response_grammar=schema)
     assert cli_gram_err is None and cli_gram_reply.content == '{"ok": true}'
+    assert all("--image" in cmd and cmd[-2:] == ["--", "Reply as your instructions say."] and "Attached images (in order):\n1. tiny" in inst for cmd, inst, _ in codex_runs)
+    claude, claude_runs = fake_cli(tmp_path, monkeypatch, ClaudeHaiku, ['{"ok": true}'])
+    assert claude(tiny_msgs, [], response_grammar=schema)[1] is None and "--image" not in claude_runs[0][0]
 
 
 def test_multimodal_compatibility_and_openai_vllm_cli_image_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert Openai.supports_images is True and Qwen9B.supports_images is True and Qwen27B.supports_images is True
+    assert all(cls.supports_images for cls in (Openai, Qwen9B, Qwen27B, CodexLuna, CodexAstra, CodexSol, CodexTerra))
     assert Goedel8B.supports_images is False and Model.supports_images is False and HarnessWrapper.supports_images is False
-    assert all(not cls.supports_images for cls in (CodexLuna, ClaudeHaiku, AntigravityNeonLow, PiAstraLow))
+    assert all(not cls.supports_images for cls in (ClaudeHaiku, AntigravityNeonLow, PiAstraLow))
     done = json.dumps({"content": "Done.", "calls": []})
     _assert_openai_mm(tmp_path, monkeypatch, done)
     q27, engine, tiny_msgs, base_len = _assert_vllm_mm(portal, tmp_path)
