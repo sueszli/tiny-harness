@@ -1,7 +1,6 @@
 import json
 import random
 import re
-import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -134,11 +133,7 @@ def _cli(backend: VLLM.Backend, compaction: bool) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    try:
-        _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
+    _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
 
 
 if __name__ == "__main__":

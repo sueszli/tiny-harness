@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Self, get_args
 from unittest.mock import AsyncMock, Mock
 
+import click
 import httpx2
 import openai as openai_sdk
 import pytest
@@ -1053,7 +1054,7 @@ def test_model_choices_are_the_discovered_models(monkeypatch: pytest.MonkeyPatch
     for name in (*_cli_models(), "openai"):
         _run_cli(monkeypatch, ["hi", "--model", name])
     assert chosen == ["qwen9b", "goedel8b", *_cli_models(), "openai"]
-    with pytest.raises(SystemExit):
+    with pytest.raises(click.BadParameter, match=r"'gpt' is not one of"):
         _run_cli(monkeypatch, ["hi", "--model", "gpt"])
 
 

@@ -160,11 +160,7 @@ def _cli(device: str, generator: str, keep_dir: Path | None, expect_device: str 
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    try:
-        _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
-    except click.ClickException as err:
-        err.show()
-        sys.exit(err.exit_code)
+    _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
 
 
 if __name__ == "__main__":

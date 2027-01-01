@@ -1,9 +1,8 @@
 import inspect
 import json
-import sys
 from collections.abc import Callable, Collection, Iterator
 from functools import cache, partial
-from typing import Any, Literal, Self, cast, get_args
+from typing import Any, Literal, Self, get_args
 
 import click
 from pydantic import ValidationError
@@ -197,8 +196,4 @@ def main(task: str, model: type[Model], system_prompt: str | None, backend: Lite
 
 
 if __name__ == "__main__":
-    try:
-        main(prog_name=main.name, standalone_mode=False)
-    except click.ClickException:
-        cast(click.ClickException, sys.exception()).show()
-        sys.exit(cast(click.ClickException, sys.exception()).exit_code)
+    main(prog_name=main.name, standalone_mode=False)

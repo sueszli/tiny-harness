@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
 
+import click
 import pytest
 from PIL import Image, ImageDraw
 
@@ -185,9 +186,13 @@ def test_cli_and_overwrite_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
     ocr.main([str(pdf), "-o", str(out), "--device", "cpu"])
     assert capsys.readouterr().out.strip() == str(out) and "hello" in out.read_text(encoding="utf-8")
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(click.UsageError, match="refusing to overwrite source PDF"):
         ocr.main([str(pdf), "-o", str(pdf), "--device", "cpu"])
-    assert exc.value.code == 2 and pdf.read_bytes() == b"%PDF-1.4\n"
+    assert pdf.read_bytes() == b"%PDF-1.4\n"
+    with pytest.raises(click.MissingParameter, match="pdf"):
+        ocr.main([])
+    with pytest.raises(click.NoSuchOption, match="--bogus"):
+        ocr.main([str(pdf), "--bogus"])
 
 
 def test_e2e_smoke_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,12 +213,16 @@ def test_e2e_smoke_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(e2e_ocr, "OcrSmoke", lambda *, device="auto", generator="pillow", keep_dir=None, expect_device=None: seen.append((device, generator, keep_dir, expect_device)))
     e2e_ocr.main(["--device", "auto", "--expect-device", "gpu:0", "--generator", "pillow"])
     assert seen == [("auto", "pillow", None, "gpu:0")]
+    with pytest.raises(click.BadParameter, match=r"'latex' is not one of"):
+        e2e_ocr.main(["--generator", "latex"])
+    with pytest.raises(click.NoSuchOption, match="--bogus"):
+        e2e_ocr.main(["--bogus"])
 
 
 def test_source_overwrite_blocked_under_optimize(tmp_path: Path) -> None:
     pdf = tmp_path / "protected.pdf"
     pdf.write_bytes(b"%PDF-1.4\noriginal")
     cli_proc = subprocess.run([sys.executable, "-O", "-m", "tiny_harness.utils.ocr", str(pdf), "-o", str(pdf), "--device", "cpu"], capture_output=True, text=True, check=False)
-    assert cli_proc.returncode == 2 and "refusing to overwrite source PDF" in cli_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
+    assert cli_proc.returncode != 0 and "UsageError" in cli_proc.stderr and "refusing to overwrite source PDF" in cli_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
     api_proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness.utils.ocr import PdfOcr; PdfOcr({str(pdf)!r}, {str(pdf)!r}, device='cpu')"], capture_output=True, text=True, check=False)
     assert api_proc.returncode != 0 and "refusing to overwrite source PDF" in api_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"

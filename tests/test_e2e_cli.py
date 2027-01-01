@@ -1,5 +1,6 @@
 from typing import Any
 
+import click
 import pytest
 
 from tests import e2e, e2e_model
@@ -23,14 +24,12 @@ def test_model_main_forwards_backend(monkeypatch: pytest.MonkeyPatch, argv: list
 
 
 def test_model_main_rejects_compaction() -> None:
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(click.NoSuchOption, match="--compaction"):
         e2e_model.main(["--compaction"])
-    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("module", [e2e, e2e_model])
-@pytest.mark.parametrize("argv", [["--backend", "tpu"], ["--back", "gpu"], ["gpu"]])
-def test_invalid_backend(module: Any, argv: list[str]) -> None:
-    with pytest.raises(SystemExit) as exc:
+@pytest.mark.parametrize(("argv", "exc_type", "pattern"), [(["--backend", "tpu"], click.BadParameter, r"'tpu' is not one of"), (["--back", "gpu"], click.NoSuchOption, "--back"), (["gpu"], click.UsageError, r"unexpected extra argument \(gpu\)")])
+def test_invalid_backend(module: Any, argv: list[str], exc_type: type[click.ClickException], pattern: str) -> None:
+    with pytest.raises(exc_type, match=pattern):
         module.main(argv)
-    assert exc.value.code == 2
