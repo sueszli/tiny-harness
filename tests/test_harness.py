@@ -604,9 +604,10 @@ def _assert_cli_launch(cls: type[HarnessWrapper], name: str, slug: str, command:
     args = set(zip(command, command[1:]))
     if issubclass(cls, Codex):
         disabled = {value for flag, value in args if flag == "--disable"}
-        assert disabled == {"apps", "browser_use", "browser_use_external", "computer_use", "goals", "hooks", "image_generation", "multi_agent", "plugins", "shell_tool", "sleep_tool", "tool_suggest", "unified_exec", "view_image"}
-        assert {"exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check"} <= set(command)
-        assert {("-m", slug), ("-c", f"model_instructions_file={json.dumps(instruction_file)}"), ("-s", "read-only"), ("-c", 'web_search="disabled"'), ("-c", 'approval_policy="never"'), ("-c", "include_permissions_instructions=false"), ("-c", "include_environment_context=false"), ("-c", 'model_reasoning_effort="xhigh"')} <= args
+        assert disabled == {"apps", "browser_use", "browser_use_external", "code_mode", "code_mode_host", "code_mode_only", "computer_use", "goals", "hooks", "image_generation", "multi_agent", "multi_agent_v2", "plugins", "shell_tool", "sleep_tool", "tool_suggest", "unified_exec", "view_image"}
+        assert {"exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--no-subagents"} <= set(command)
+        catalog_file = str(Path(options["cwd"]).parent / "tmp" / "model_catalog.json")
+        assert {("-m", slug), ("-c", f"model_catalog_json={json.dumps(catalog_file)}"), ("-c", f"model_instructions_file={json.dumps(instruction_file)}"), ("-s", "read-only"), ("-c", 'web_search="disabled"'), ("-c", 'approval_policy="never"'), ("-c", "include_permissions_instructions=false"), ("-c", "include_environment_context=false"), ("-c", 'model_reasoning_effort="xhigh"')} <= args
     elif issubclass(cls, Claude):
         assert {"-p", "--verbose", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"} <= set(command)
         assert {("--model", slug), ("--output-format", "stream-json"), ("--system-prompt-file", instruction_file), ("--tools", ""), ("--setting-sources", "")} <= args
@@ -1541,15 +1542,18 @@ def _assert_mm_engine_args_and_cli_grammar(tmp_path: Path, monkeypatch: pytest.M
     assert "images" not in json.loads(oai_gram_reqs[0][2]["input"][0]["content"][0]["text"].partition("\n\n")[2])[-1]
     oai_gram_413, oai_gram_413_err = oai_gram(tiny_msgs, [], response_grammar=schema)
     assert oai_gram_413_err == "error: context full. your last reply was dropped. call compact alone" and oai_gram_413.model is None
-    codex, _ = fake_cli(tmp_path, monkeypatch, Codex, [done, '{"ok": true}'])
-    assert codex([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [])[1] is None
-    cli_gram_reply, cli_gram_err = codex([{"role": "tool", "content": "ok", "images": (("p", b"\x89PNG"),)}], [], response_grammar=schema)
+    codex, codex_runs = fake_cli(tmp_path, monkeypatch, Codex, [done, '{"ok": true}'])
+    assert codex(tiny_msgs, [])[1] is None
+    cli_gram_reply, cli_gram_err = codex(tiny_msgs, [], response_grammar=schema)
     assert cli_gram_err is None and cli_gram_reply.content == '{"ok": true}'
+    assert all("--image" in cmd and cmd[-2:] == ["--", "Reply as your instructions say."] and "Attached images (in order):\n1. tiny" in inst for cmd, inst, _ in codex_runs)
+    claude, claude_runs = fake_cli(tmp_path, monkeypatch, Claude, ['{"ok": true}'])
+    assert claude(tiny_msgs, [], response_grammar=schema)[1] is None and "--image" not in claude_runs[0][0]
 
 
 def test_multimodal_compatibility_and_openai_vllm_cli_image_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert Openai.supports_images is True and Model.supports_images is False and HarnessWrapper.supports_images is False
-    assert all(not cls.supports_images for cls in (Codex, Claude, Antigravity, Pi))
+    assert Openai.supports_images is True and Codex.supports_images is True and Model.supports_images is False and HarnessWrapper.supports_images is False
+    assert all(not cls.supports_images for cls in (Claude, Antigravity, Pi))
     done = json.dumps({"content": "Done.", "calls": []})
     _assert_openai_mm(tmp_path, monkeypatch, done)
     q27, engine, tiny_msgs, base_len = _assert_vllm_mm(portal, tmp_path)

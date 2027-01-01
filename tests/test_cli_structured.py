@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 import signal
@@ -12,6 +14,7 @@ from typing import Any, ClassVar
 
 import pytest
 import pytest_mock
+from PIL import Image
 
 from tests.cli_guard import register_stub
 from tiny_harness.llms.antigravity import Antigravity
@@ -180,10 +183,10 @@ def test_tool_use_is_rejected_for_antigravity_codex_and_pi(tmp_path: Path, monke
     assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     for event_type in ("item.started", "item.updated", "item.completed"):
-        events = _codex_events(payload, extra=({"type": event_type, "item": {"type": "command_execution"}},))
-        _emit(tmp_path, monkeypatch, "codex", *events)
-        reply, err = Codex(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-        assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
+        for bad_item in ({"type": "command_execution"}, {"type": "tool_call", "id": "call_1", "tool": "exec"}):
+            _emit(tmp_path, monkeypatch, "codex", *_codex_events(payload, extra=({"type": event_type, "item": bad_item},)))
+            reply, err = Codex(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+            assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     valid = _pi_end(payload)
     for bad in ([{"type": "tool_execution_start"}, valid], [{"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start"}}, valid], [_pi_end(payload, reason="toolUse")], [{"type": "message_end", "message": {"role": "assistant", "provider": "openai", "model": _C.PI_MODEL, "stopReason": "stop", "content": [{"type": "toolCall"}]}}, valid], [{"type": "message_end", "message": {"role": "toolResult"}}, valid]):
@@ -489,3 +492,59 @@ def test_cli_rejects_late_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(os, "waitid", lambda *args: _delayed_waitid(waitid, clock, monkeypatch, *args))
     reply, error = Antigravity(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
     assert error and "timed out" in error and not reply.content
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (24, 24), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_codex_attaches_ephemeral_png_images_and_enforces_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record, events = tmp_path / "codex_img.json", _codex_events('{"answer":"saw pngs"}')
+    stub = f"import base64, json, os, stat, sys\nfrom pathlib import Path\nargv = sys.argv[1:]\npaths = [argv[i + 1] for i, a in enumerate(argv) if a == '--image']\nfiles = [{{'path': p, 'mode': stat.S_IMODE(Path(p).stat().st_mode), 'data': base64.b64encode(Path(p).read_bytes()).decode('ascii')}} for p in paths]\nPath({str(record)!r}).write_text(json.dumps({{'argv': argv, 'cwd': os.getcwd(), 'home': os.environ['HOME'], 'tmpdir': os.environ['TMPDIR'], 'instructions': (Path.cwd() / 'instructions.md').read_text(encoding='utf-8'), 'files': files}}), encoding='utf-8')\nfor event in {events!r}:\n    print(json.dumps(event))\n"
+    _install_stub(tmp_path, monkeypatch, "codex", stub)
+    png1, png2, cli = _png_bytes((220, 30, 30)), _png_bytes((30, 80, 225)), Codex(model=_C.CODEX_MODEL, timeout=5)
+    assert cli.supports_images is True
+    reply, err = cli([{"role": "user", "content": "inspect", "images": (("../../etc/passwd\n--evil", png1), ("page 2", png2))}], [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "saw pngs"}
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    argv, files = seen["argv"], seen["files"]
+    assert argv[-2:] == ["--", "Reply as your instructions say."] and len(files) == 2 and [item["mode"] for item in files] == [0o600, 0o600]
+    assert [base64.b64decode(item["data"]) for item in files] == [png1, png2] and [Path(item["path"]).name for item in files] == ["image-1.png", "image-2.png"]
+    assert all(Path(item["path"]).is_relative_to(Path(seen["tmpdir"])) and not Path(item["path"]).is_relative_to(Path(seen["cwd"])) and not Path(item["path"]).is_relative_to(Path(seen["home"])) and not Path(item["path"]).exists() for item in files)
+    assert "Attached images (in order):\n1. ../../etc/passwd\n--evil\n2. page 2" in seen["instructions"] and '"images"' not in seen["instructions"]
+    record.unlink()
+    _, bad_err = cli([{"role": "user", "content": "pdf", "images": (("doc", b"%PDF-1.4\n"),)}], [], response_grammar=_C.SCHEMA)
+    assert bad_err is not None and "invalid PNG image attachment" in bad_err and not record.exists()
+    _, count_err = cli([{"role": "user", "content": "many", "images": tuple((f"p{i}", png1) for i in range(17))}], [], response_grammar=_C.SCHEMA)
+    _, bytes_err = cli([{"role": "user", "content": "big", "images": (("big", png1 + b"0" * (20 << 20)),)}], [], response_grammar=_C.SCHEMA)
+    cli.max_prompt_tokens = 1500
+    _, tok_err = cli([{"role": "user", "content": "tok", "images": (("p1", png1),)}], [], response_grammar=_C.SCHEMA)
+    assert count_err == bytes_err == tok_err == Codex.context_full_error and not record.exists()
+
+
+@pytest.mark.parametrize("case", [({"model": _C.CODEX_MODEL}, _C.UNSET, "xhigh"), ({"model": _C.CODEX_MODEL, "reasoning_effort": "medium"}, _C.UNSET, "medium"), ({"model": _C.CODEX_MODEL}, None, None)])
+def test_codex_disables_code_mode_and_writes_ephemeral_no_tool_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[dict[str, Any], Any, str | None]) -> None:
+    kwargs, override_effort, expected_effort = case
+    record, events = tmp_path / "codex_catalog.json", _codex_events('{"answer":"ok"}')
+    stub = f"import json, os, sys\nfrom pathlib import Path\nargv = sys.argv[1:]\ncfg = [argv[i + 1] for i, a in enumerate(argv) if a == '-c']\ncat_arg = next(v for v in cfg if v.startswith('model_catalog_json='))\ncat_path = json.loads(cat_arg.split('=', 1)[1])\nPath({str(record)!r}).write_text(json.dumps({{'argv': argv, 'cfg': cfg, 'cwd': os.getcwd(), 'home': os.environ['HOME'], 'tmpdir': os.environ['TMPDIR'], 'catalog_path': cat_path, 'catalog': json.loads(Path(cat_path).read_text(encoding='utf-8'))}}), encoding='utf-8')\nfor event in {events!r}:\n    print(json.dumps(event))\n"
+    _install_stub(tmp_path, monkeypatch, "codex", stub)
+    cli = Codex(timeout=5, **kwargs)
+    if override_effort is not _C.UNSET:
+        cli.reasoning_effort = override_effort
+    reply, err = cli(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "ok"}
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    argv, cfg, cat_path = seen["argv"], seen["cfg"], Path(seen["catalog_path"])
+    disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
+    assert "--no-subagents" in argv and {"code_mode", "code_mode_host", "code_mode_only", "multi_agent_v2"} <= disabled
+    assert cat_path.is_relative_to(Path(seen["tmpdir"])) and not cat_path.is_relative_to(Path(seen["cwd"])) and not cat_path.is_relative_to(Path(seen["home"])) and not cat_path.exists()
+    effort_cfg = [v for v in cfg if v.startswith("model_reasoning_effort=")]
+    assert effort_cfg == ([f"model_reasoning_effort={json.dumps(expected_effort)}"] if expected_effort is not None else [])
+    models = seen["catalog"]["models"]
+    assert len(models) == 1
+    spec = models[0]
+    assert spec["slug"] == cli.model and spec["display_name"] == cli.model and spec["context_window"] == cli.context_window
+    assert spec["default_reasoning_level"] == expected_effort and spec["supported_reasoning_levels"] == ([{"effort": expected_effort, "description": expected_effort}] if expected_effort is not None else [])
+    assert spec["tool_mode"] == "direct" and spec["shell_type"] == "disabled" and spec["multi_agent_version"] == "disabled" and spec["apply_patch_tool_type"] is None and spec["experimental_supported_tools"] == [] and spec["supports_search_tool"] is False and spec["input_modalities"] == ["text", "image"]
