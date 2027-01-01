@@ -4,18 +4,17 @@ import io
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import click
 from PIL import Image, ImageDraw, ImageFont
 
-from tiny_harness.utils.ocr import PdfOcr
+from tiny_harness.utils.ocr import main as ocr_main
 
 
 class OcrSmoke:
@@ -91,16 +90,18 @@ class OcrSmoke:
         return sum(count >= 15 for count in counts)
 
     @staticmethod
-    def _run_smoke(device: str, generator: str, out_dir: Path, check_only_output: bool) -> list[tuple[int, int]]:
+    def _run_smoke(device: str, generator: str, out_dir: Path, check_only_output: bool) -> tuple[str, list[tuple[int, int]]]:
         with tempfile.TemporaryDirectory(prefix="e2e-ocr-src-") as src_name:
             src_dir = Path(src_name)
             pdf_path = OcrSmoke.build_synthetic_pdf(src_dir / "synthetic.pdf", generator=generator)
             md_path = out_dir / "synthetic.md"
-            proc = subprocess.run([sys.executable, "-m", "tiny_harness.utils.ocr", str(pdf_path), "-o", str(md_path), "--device", device], capture_output=True, text=True, check=False)
-            assert proc.returncode == 0, f"OCR CLI failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+            paddleocr: Any = importlib.import_module("paddleocr")
+            with patch.object(paddleocr, "PaddleOCRVL", wraps=paddleocr.PaddleOCRVL) as pipeline:
+                ocr_main([str(pdf_path), "-o", str(md_path), "--device", device], standalone_mode=False)
+            pipeline.assert_called_once()
             assert list(src_dir.iterdir()) == [pdf_path], f"unexpected sidecar files in {src_dir}"
             pdf_path.unlink()
-            return OcrSmoke.verify_markdown(md_path, check_only_output=check_only_output)
+            return str(pipeline.call_args.kwargs["device"]), OcrSmoke.verify_markdown(md_path, check_only_output=check_only_output)
 
     @staticmethod
     def build_synthetic_pdf(pdf_path: Path, *, generator: str = "pillow") -> Path:
@@ -138,30 +139,25 @@ class OcrSmoke:
 
     def __new__(cls, *, device: str = "auto", generator: str = "pillow", keep_dir: Path | None = None, expect_device: str | None = None) -> None:
         cls._require_compute_node()
-        resolved = PdfOcr.resolve_device(device)
-        assert expect_device is None or resolved == expect_device, f"expected resolved device {expect_device!r}, got {resolved!r}"
         start = time.time()
         if keep_dir is not None:
             keep_dir.mkdir(parents=True, exist_ok=True)
-            sizes = cls._run_smoke(device, generator, keep_dir, False)
+            resolved, sizes = cls._run_smoke(device, generator, keep_dir, False)
         else:
             with tempfile.TemporaryDirectory(prefix="e2e-ocr-out-") as out_name:
-                sizes = cls._run_smoke(device, generator, Path(out_name), True)
+                resolved, sizes = cls._run_smoke(device, generator, Path(out_name), True)
+        assert expect_device is None or resolved == expect_device, f"expected resolved device {expect_device!r}, got {resolved!r}"
         print(f"PASS ocr-e2e: device={device} resolved={resolved} generator={generator} images={len(sizes)} sizes={sizes} elapsed={time.time() - start:.1f}s")
 
 
-@click.command(name="python -m tests.e2e_ocr", context_settings={"help_option_names": ["-h", "--help"]})
+@click.command(context_settings={"help_option_names": ["-h", "--help"]})
 @click.option("-d", "--device", type=str, default="auto", show_default=True)
 @click.option("--generator", type=click.Choice(["pillow", "reportlab"]), default="pillow", show_default=True)
 @click.option("--keep-dir", type=click.Path(path_type=Path), default=None)
 @click.option("--expect-device", type=str, default=None)
-def _cli(device: str, generator: str, keep_dir: Path | None, expect_device: str | None) -> None:
+def main(device: str, generator: str, keep_dir: Path | None, expect_device: str | None) -> None:
     OcrSmoke(device=device, generator=generator, keep_dir=keep_dir, expect_device=expect_device)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    _cli.main(args=None if argv is None else list(argv), prog_name=_cli.name, standalone_mode=False)
-
-
 if __name__ == "__main__":
-    main()
+    main(standalone_mode=False)
