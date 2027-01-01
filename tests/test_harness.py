@@ -48,7 +48,7 @@ from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper, Model, Reply
 from tiny_harness.llms.openai import Openai
 from tiny_harness.llms.pi import Pi
-from tiny_harness.llms.vllm import VLLM
+from tiny_harness.llms.vllm import Goedel8B, Qwen9B, Qwen27B
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.bash import Bash
@@ -113,7 +113,9 @@ def FakeEngine(replies: list[str]) -> SimpleNamespace:
     return engine
 
 
-class _UnknownVLLM(VLLM, abstract=True):
+class _UnknownVLLM(Qwen9B, abstract=True):
+    _strip_think = None
+
     def __new__(cls) -> Self:
         return object.__new__(cls)
 
@@ -124,19 +126,20 @@ def portal() -> Iterator[BlockingPortal]:
         yield worker
 
 
-def qwen(portal: BlockingPortal, replies: list[str], room: int, cls: type[VLLM] = VLLM) -> VLLM:
-    model = cls.__new__(cls)
-    model.engine, model.token_budget, model.max_prompt_tokens = FakeEngine(replies), 100, room
+def qwen(portal: BlockingPortal, replies: list[str], room: int) -> Qwen9B:
+    model = Qwen9B.__new__(Qwen9B)
+    model.engine, model.token_budget, model.max_prompt_tokens, model.enable_thinking = FakeEngine(replies), 100, room, True
     model.portal = portal
     return model
 
 
-@pytest.mark.parametrize("settings", [dict(max_tokens=0), dict(max_model_len=0), dict(max_num_seqs=0), dict(max_tokens=8192, max_model_len=8192), dict(model="unknown"), dict(reasoning_effort="high")])
+@pytest.mark.parametrize("settings", [dict(max_tokens=0), dict(max_model_len=0), dict(max_num_seqs=0), dict(max_tokens=8192, max_model_len=8192), dict(reasoning_effort="high")])
 def test_vllm_rejects_invalid_settings(monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any]) -> None:
     monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
     monkeypatch.setattr(vllm_mod, "start_blocking_portal", lambda: pytest.fail("started engine setup"))
+    bad_cls: Any = Qwen9B
     with pytest.raises(AssertionError):
-        VLLM(**settings)
+        bad_cls(**settings)
 
 
 def _undo_and_tokenizer(preflight: pytest.MonkeyPatch, tokenizer: object) -> object:
@@ -145,13 +148,12 @@ def _undo_and_tokenizer(preflight: pytest.MonkeyPatch, tokenizer: object) -> obj
 
 
 def test_vllm_sample_rejects_unknown_model(portal: BlockingPortal) -> None:
-    for model in (object.__new__(VLLM), object.__new__(_UnknownVLLM)):
-        with pytest.raises(AssertionError, match="sample does not support"):
-            model(requests=[])
-        with pytest.raises(AssertionError, match=f"sample does not support {type(model).__name__}"):
-            model(requests=[("must not generate", 41)])
     unknown = object.__new__(_UnknownVLLM)
-    unknown.portal, unknown.token_budget, unknown.max_prompt_tokens = portal, 16, 100
+    with pytest.raises(AssertionError, match="sample does not support _UnknownVLLM"):
+        unknown(requests=[])
+    with pytest.raises(AssertionError, match="sample does not support _UnknownVLLM"):
+        unknown(requests=[("must not generate", 41)])
+    unknown.portal, unknown.token_budget, unknown.max_prompt_tokens, unknown.enable_thinking = portal, 16, 100, True
     unknown.engine = FakeEngine(["leaked"])
     with pytest.MonkeyPatch.context() as preflight:
         preflight.setattr(unknown, "_strip_think", True)
@@ -195,9 +197,9 @@ def _patch_vllm_sample(monkeypatch: pytest.MonkeyPatch, context: int, slots: int
     monkeypatch.setattr(vllm_mod.atexit, "register", lambda _callback: None)
 
 
-@pytest.mark.parametrize("model_id, defaults", [("qwen9b", (8192, 32768, 8)), ("qwen27b", (32768, 262144, None))])
+@pytest.mark.parametrize("model_cls, defaults", [(Qwen9B, (8192, 32768, 8)), (Qwen27B, (32768, 262144, None))])
 @pytest.mark.parametrize("overrides", [False, True])
-def test_vllm_sample(monkeypatch: pytest.MonkeyPatch, overrides: bool, model_id: str, defaults: tuple[int, int, int | None]) -> None:
+def test_vllm_sample(monkeypatch: pytest.MonkeyPatch, overrides: bool, model_cls: type[Qwen9B | Qwen27B], defaults: tuple[int, int, int | None]) -> None:
     settings: dict[str, Any] = dict(max_tokens=32768, max_model_len=36864, max_num_seqs=48) if overrides else {}
     budget, context, slots = (32768, 36864, 48) if overrides else defaults
     seen, failure, cancelled, failing = set(), RuntimeError("generation failed"), [], [False]
@@ -205,7 +207,7 @@ def test_vllm_sample(monkeypatch: pytest.MonkeyPatch, overrides: bool, model_id:
     state = SimpleNamespace(budget=budget, seen=seen, on_seen=seen.add, replies=replies, failing=failing, fail=AsyncMock(side_effect=failure), on_cancel=cancelled.append)
     tokenize = lambda messages, **_: [0] * (context - budget + 1) if messages[0]["content"] == "long" else [int(messages[0]["content"])]
     _patch_vllm_sample(monkeypatch, context, slots, (partial(_sample_generate, state), tokenize))
-    with VLLM(model=model_id, **settings) as model:
+    with model_cls(**settings) as model:
         assert model.max_prompt_tokens == context - budget
         with pytest.raises(AssertionError, match=f"prompt too long: {context - budget + 1} > {context - budget}"):
             model(requests=[("long", 41)])
@@ -256,7 +258,7 @@ def test_vllm_sample_goedel(monkeypatch: pytest.MonkeyPatch, overrides: bool) ->
     replies = [("theorem a : True := by trivial", "stop"), ("", "stop"), ("partial proof", "length"), ("<think>note</think>proof", "stop")]
     state = SimpleNamespace(budget=budget, tokenizer=tokenizer, requests=requests, expected_tokens=expected_tokens, seen=seen, on_seen=seen.add, replies=replies, failing=failing, fail=AsyncMock(side_effect=failure), on_cancel=cancelled.append)
     _patch_vllm_sample(monkeypatch, context, slots, (partial(_goedel_generate, state), lambda messages, **kw: _goedel_template(tokenizer, tokenized.append, messages, **kw)))
-    with VLLM(model="goedel8b", **settings) as model:
+    with Goedel8B(**settings) as model:
         assert model.max_prompt_tokens == context - budget
         with pytest.raises(AssertionError, match="prompt too long:"):
             model(requests=[("x " * (context - budget), 41)])
@@ -520,7 +522,7 @@ def test_chats_from_threads_are_in_flight_together(portal: BlockingPortal) -> No
 
 
 def test_model_helpers_are_private() -> None:
-    assert not {"cleanup", "ready", "sleep", "wake", "use"} & vars(VLLM).keys()
+    assert not any(hasattr(Qwen9B, name) for name in ("cleanup", "ready", "sleep", "wake", "use"))
     assert not hasattr(Model, "use")
     assert not hasattr(HarnessWrapper, "is_ready")
 
@@ -838,7 +840,7 @@ def mock_openai(monkeypatch: pytest.MonkeyPatch, replies: list[dict[str, Any] | 
     return Openai(), requests
 
 
-@pytest.mark.parametrize(("provider", "config"), [(Codex, {"timeout": 30}), (VLLM, {"max_tokens": 64})])
+@pytest.mark.parametrize(("provider", "config"), [(Codex, {"timeout": 30}), (Qwen9B, {"max_tokens": 64})])
 def test_prompt_constructor_configuration(monkeypatch: pytest.MonkeyPatch, provider: type[Model], config: dict[str, int]) -> None:
     events = []
     monkeypatch.setattr(provider, "__init__", lambda self, **kwargs: events.append(kwargs))
@@ -1182,12 +1184,15 @@ def test_model_choices_are_the_discovered_models(monkeypatch: pytest.MonkeyPatch
     for model_type in models.values():
         monkeypatch.setattr(model_type, "__init__", lambda self, **kw: setattr(self, "_seen_cfg", kw))
         monkeypatch.setattr(model_type, "__call__", lambda self, *_: (chosen.append((self.name, getattr(self, "_seen_cfg", {}))) or scripted(), None))
-    assert list(models) == ["antigravity", "claude", "codex", "openai", "pi", "vllm"]
+    assert list(models) == ["antigravity", "claude", "codex", "goedel8b", "openai", "pi", "qwen27b", "qwen9b"]
     _run_cli(monkeypatch, ["hi"])
-    _run_cli(monkeypatch, ["hi", "--model", "vllm", "--model-id", "goedel8b", "--reasoning-effort", "off"])
+    _run_cli(monkeypatch, ["hi", "--model", "goedel8b", "--reasoning-effort", "off"])
     for name in ("antigravity", "claude", "codex", "openai", "pi"):
         _run_cli(monkeypatch, ["hi", "--model", name, "--model-id", f"{name}-m", "--reasoning-effort", "high"])
-    assert chosen == [("vllm", {}), ("vllm", {"model": "goedel8b", "reasoning_effort": "off"}), *((n, {"model": f"{n}-m", "reasoning_effort": "high"}) for n in ("antigravity", "claude", "codex", "openai", "pi"))]
+    assert chosen == [("qwen9b", {}), ("goedel8b", {"reasoning_effort": "off"}), *((n, {"model": f"{n}-m", "reasoning_effort": "high"}) for n in ("antigravity", "claude", "codex", "openai", "pi"))]
+    for pinned in ("qwen9b", "qwen27b", "goedel8b"):
+        with pytest.raises(AssertionError, match=f"--model-id is not supported for pinned model {pinned}"):
+            _run_cli(monkeypatch, ["hi", "--model", pinned, "--model-id", "other"])
     with pytest.raises(click.BadParameter, match=r"'gpt' is not one of"):
         _run_cli(monkeypatch, ["hi", "--model", "gpt"])
     with pytest.raises(click.NoSuchOption, match="--backend"):
@@ -1211,7 +1216,7 @@ def _checked_read(fail: bool, sandbox: Sandbox, path: str) -> str:
 @pytest.mark.parametrize("fail", [False, True])
 def test_cli_cleans_workspace(monkeypatch: pytest.MonkeyPatch, fail: bool) -> None:
     seen: list[Path] = []
-    monkeypatch.setattr(VLLM, "__new__", staticmethod(lambda cls, **_: FakeModel([scripted(("write", {"path": "a.txt", "content": "x"})), scripted(("read", {"path": "a.txt"})), "Done."])))
+    monkeypatch.setattr(Qwen9B, "__new__", staticmethod(lambda cls, **_: FakeModel([scripted(("write", {"path": "a.txt", "content": "x"})), scripted(("read", {"path": "a.txt"})), "Done."])))
     monkeypatch.setattr(Sandbox, "_write", lambda sandbox, path, content: _checked_write(seen.append, sandbox, path, content))
     monkeypatch.setattr(Sandbox, "_read", lambda sandbox, path: _checked_read(fail, sandbox, path))
     for _ in range(2):
@@ -1222,13 +1227,13 @@ def test_cli_cleans_workspace(monkeypatch: pytest.MonkeyPatch, fail: bool) -> No
 
 def test_cli_uses_one_model_snapshot_for_choices_and_lookup(monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture) -> None:
     chosen: list[str] = []
-    monkeypatch.setattr(VLLM, "__call__", lambda self, *_: (chosen.append(self.name) or scripted(), None))
-    monkeypatch.setattr(VLLM, "__init__", lambda self, **_: None)
+    monkeypatch.setattr(Goedel8B, "__call__", lambda self, *_: (chosen.append(self.name) or scripted(), None))
+    monkeypatch.setattr(Goedel8B, "__init__", lambda self, **_: None)
 
     discover = mocker.spy(Model, "discover_models")
-    _run_cli(monkeypatch, ["hi", "--model", "vllm", "--model-id", "goedel8b"])
+    _run_cli(monkeypatch, ["hi", "--model", "goedel8b"])
     discover.assert_called_once_with()
-    assert chosen == ["vllm"]
+    assert chosen == ["goedel8b"]
 
 
 def _make_recorded_fake(name: str, on_model: Callable[[tuple[str, Any]], None]) -> Any:
@@ -1252,14 +1257,15 @@ def test_custom_system_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert all(seen[0] == {"role": "system", "content": custom} for seen in model.seen)
         assert model.seen[3][:2] == [{"role": "system", "content": custom}, {"role": "user", "content": "write hi.txt"}]
     seen_cli: list[tuple[str, Any]] = []
-    monkeypatch.setattr(VLLM, "__new__", staticmethod(lambda cls, **kw: _make_recorded_fake(kw.get("model", cls.name), seen_cli.append)))
-    cases = [(["hi"], "vllm", default), (["hi", "--system-prompt", "Custom CLI."], "vllm", "Custom CLI."), (["hi", "--system-prompt", ""], "vllm", ""), (["hi", "--system-prompt", "None"], "vllm", "None"), (["hi", "--model", "vllm", "--model-id", "goedel8b", "--system-prompt", "Goedel."], "goedel8b", "Goedel.")]
+    for cls in (Qwen9B, Goedel8B):
+        monkeypatch.setattr(cls, "__new__", staticmethod(lambda model_cls, **_: _make_recorded_fake(model_cls.name, seen_cli.append)))
+    cases = [(["hi"], "qwen9b", default), (["hi", "--system-prompt", "Custom CLI."], "qwen9b", "Custom CLI."), (["hi", "--system-prompt", ""], "qwen9b", ""), (["hi", "--system-prompt", "None"], "qwen9b", "None"), (["hi", "--model", "goedel8b", "--system-prompt", "Goedel."], "goedel8b", "Goedel.")]
     for argv, _, _ in cases:
         _run_cli(monkeypatch, argv)
     assert [(name, model.seen[0][0]["content"]) for name, model in seen_cli] == [(name, expected) for _, name, expected in cases]
 
 
-@pytest.mark.parametrize("provider", [Reply, Model, HarnessWrapper, Openai, VLLM, Codex, Claude, Pi, Antigravity])
+@pytest.mark.parametrize("provider", [Reply, Model, HarnessWrapper, Openai, Qwen9B, Qwen27B, Goedel8B, Codex, Claude, Pi, Antigravity])
 def test_model_methods_are_private(provider: type[object]) -> None:
     expected = {"discover_models"} if provider is Model else set()
     assert {name for name, value in vars(provider).items() if not name.startswith("_") and (isfunction(value) or isinstance(value, (staticmethod, classmethod)))} == expected
@@ -1268,7 +1274,7 @@ def test_model_methods_are_private(provider: type[object]) -> None:
 def test_llm_modules_have_no_public_functions_or_wrapper_classes() -> None:
     assert {name for name, value in vars(model_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == model_mod.__name__} == {"Reply", "Model", "HarnessWrapper"}
     assert {name for name, value in vars(openai_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == openai_mod.__name__} == {"Openai"}
-    assert {name for name, value in vars(vllm_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == vllm_mod.__name__} == {"VLLM"}
+    assert {name for name, value in vars(vllm_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == vllm_mod.__name__} == {"Qwen9B", "Qwen27B", "Goedel8B"}
     assert {name for name, value in vars(codex_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == codex_mod.__name__} == {"Codex"}
     assert {name for name, value in vars(claude_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == claude_mod.__name__} == {"Claude"}
     assert {name for name, value in vars(pi_mod).items() if not name.startswith("_") and getattr(value, "__module__", None) == pi_mod.__name__} == {"Pi"}
@@ -1466,10 +1472,9 @@ def _assert_openai_mm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done: str
     assert err_413 == "error: context full. your last reply was dropped. call compact alone" and reply_413.model is None
 
 
-def _assert_vllm_mm(portal: BlockingPortal, tmp_path: Path) -> tuple[VLLM, SimpleNamespace, list[dict[str, Any]], int]:
-    q27 = VLLM.__new__(VLLM)
-    q27.supports_images = True
-    setattr(q27, "_max_images", 8)
+def _assert_vllm_mm(portal: BlockingPortal, tmp_path: Path) -> tuple[Qwen27B, SimpleNamespace, list[dict[str, Any]], int]:
+    q27 = Qwen27B.__new__(Qwen27B)
+    q27.supports_images, q27.enable_thinking = True, True
     seen_prompts: list[dict[str, Any]] = []
     engine = FakeEngine([f"</think><tool_call>\n<function={_ImageTool.name}>\n<parameter=label>\nfig page 1\n</parameter>\n<parameter=text>\nFirst page\n</parameter>\n</function>\n</tool_call>", f"</think><tool_call>\n<function={_ImageTool.name}>\n<parameter=label>\npad page 1\n</parameter>\n<parameter=text>\nliteral <|image_pad|> and <|video_pad|>\n</parameter>\n</function>\n</tool_call>", "</think>Done."])
     setattr(engine, "model_config", SimpleNamespace(model="Qwen/Qwen3.8-27B", revision="37561816e66b5b9153b1b64c10968c18c1e6f4a0"))
@@ -1493,7 +1498,7 @@ def _assert_vllm_mm(portal: BlockingPortal, tmp_path: Path) -> tuple[VLLM, Simpl
     return q27, engine, tiny_msgs, base_len
 
 
-def _assert_vllm_mm_limits_and_grammar(portal: BlockingPortal, monkeypatch: pytest.MonkeyPatch, q27: VLLM, ctx: tuple[SimpleNamespace, list[dict[str, Any]], int, dict[str, Any]]) -> None:
+def _assert_vllm_mm_limits_and_grammar(portal: BlockingPortal, monkeypatch: pytest.MonkeyPatch, q27: Qwen27B, ctx: tuple[SimpleNamespace, list[dict[str, Any]], int, dict[str, Any]]) -> None:
     engine, tiny_msgs, base_len, schema = ctx
     tiny_images = tiny_msgs[1]["images"]
     monkeypatch.setattr(engine, "generate", lambda prompt, _params, _rid: _reject_mm_generate("At most 8 image(s) may be provided", prompt))
@@ -1502,9 +1507,8 @@ def _assert_vllm_mm_limits_and_grammar(portal: BlockingPortal, monkeypatch: pyte
     monkeypatch.setattr(engine, "generate", lambda prompt, _params, _rid: _reject_mm_generate("unexpected processor error", prompt))
     with pytest.raises(AssertionError, match="unexpected processor error"):
         q27(tiny_msgs, [])
-    q9 = VLLM.__new__(VLLM)
-    q9.supports_images = True
-    setattr(q9, "_max_images", 4)
+    q9 = Qwen9B.__new__(Qwen9B)
+    q9.supports_images, q9.enable_thinking = True, True
     q9.portal, q9.token_budget, q9.max_prompt_tokens = portal, 100, 100000
     q9.engine = SimpleNamespace(generate=Mock(), get_tokenizer=lambda: load_tokenizer("RedHatAI/Qwen3.5-9B-quantized.w8a8", revision="4257ccf0e5c6f87246fd96ea2e4fb16817101558"))
     assert prompt_tokens(q9, [{"role": "user", "content": "hi"}, {"role": "tool", "content": "literal <|image_pad|>", "images": tiny_images}], []).count(q9.engine.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")) == 1
@@ -1527,7 +1531,7 @@ def _assert_mm_engine_args_and_cli_grammar(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(vllm_mod.AsyncLLM, "from_engine_args", lambda args: seen_args.append(args) or SimpleNamespace(shutdown=lambda: None))
     monkeypatch.setattr(vllm_mod.atexit, "register", lambda _cb: None)
     monkeypatch.setattr(vllm_mod.current_platform, "is_cpu", lambda: False)
-    with VLLM(model="qwen9b") as m9, VLLM(model="qwen27b") as m27, VLLM(model="goedel8b") as mg:
+    with Qwen9B() as m9, Qwen27B() as m27, Goedel8B() as mg:
         assert m9.supports_images is True and m27.supports_images is True and mg.supports_images is False
     assert seen_args[0].limit_mm_per_prompt == {"image": 4, "video": 0} and seen_args[1].limit_mm_per_prompt == {"image": 8, "video": 0} and not hasattr(seen_args[2], "limit_mm_per_prompt") and seen_args[0].reasoning_parser == "qwen3" and seen_args[2].reasoning_parser == "qwen3"
     oai_gram, oai_gram_reqs = mock_openai(monkeypatch, [openai_payload(text='{"ok": true}') | {"model": "gpt-5.4-2026-03-05"}, (413, {"error": {"message": "payload too large"}})])

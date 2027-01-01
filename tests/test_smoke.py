@@ -63,7 +63,7 @@ def test_package_resources_and_discovery() -> None:
     tool_names = {tool.name for tool in discover_tools()}
     expected = {"bash", "compact", "compile_lean", "compile_velvet", "edit", "eval_lean", "eval_velvet", "lean_author", "lean_prover", "read", "velvet_author", "verify_lean_defs", "verify_lean_theorem", "verify_velvet", "write"}
     assert tool_names == expected
-    assert set(Model.discover_models()) == {"antigravity", "claude", "codex", "openai", "pi", "vllm"}
+    assert set(Model.discover_models()) == {"antigravity", "claude", "codex", "goedel8b", "openai", "pi", "qwen27b", "qwen9b"}
 
 
 def test_sandbox_isolation_and_file_ops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

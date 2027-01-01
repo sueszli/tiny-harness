@@ -14,7 +14,7 @@ from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import Reply
 from tiny_harness.llms.openai import Openai
 from tiny_harness.llms.pi import Pi
-from tiny_harness.llms.vllm import VLLM
+from tiny_harness.llms.vllm import Qwen9B
 
 
 class Const:
@@ -83,7 +83,7 @@ def test_openai_explicit_model_reports_snapshot_and_clears_on_pinned_mismatch(mo
         assert mismatch_err is not None and mismatch_reply.model is None
 
 
-def _assert_vllm_configs(model: VLLM, cfg9: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+def _assert_vllm_configs(model: Qwen9B, cfg9: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(model.engine, "model_config", cfg9, raising=False)
     reply_a, err_a = model(Const.MSG, [])
     reply_b, err_b = model(Const.MSG, [])
@@ -113,7 +113,7 @@ def test_vllm_chat_identifies_actual_loaded_local_model(monkeypatch: pytest.Monk
     monkeypatch.setattr(engine, "shutdown", Mock(), raising=False)
     monkeypatch.setattr("tiny_harness.llms.vllm.AsyncEngineArgs", SimpleNamespace)
     monkeypatch.setattr("tiny_harness.llms.vllm.AsyncLLM.from_engine_args", lambda args: engine)
-    with VLLM(model="qwen9b") as model:
+    with Qwen9B() as model:
         _assert_vllm_configs(model, cfg9, monkeypatch)
         monkeypatch.delattr(model.engine, "vllm_config")
         monkeypatch.delattr(model.engine, "model_config")

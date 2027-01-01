@@ -17,7 +17,7 @@ from tiny_harness.llms.claude import Claude
 from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper, Reply
 from tiny_harness.llms.pi import Pi
-from tiny_harness.llms.vllm import VLLM
+from tiny_harness.llms.vllm import Qwen9B
 from tiny_harness.tools.write import Write
 
 
@@ -49,10 +49,10 @@ def _recording_engine(replies: list[str]) -> SimpleNamespace:
 
 
 @contextmanager
-def _qwen(replies: list[str], room: int = 100000) -> Iterator[tuple[VLLM, SimpleNamespace]]:
-    model = VLLM.__new__(VLLM)
+def _qwen(replies: list[str], room: int = 100000) -> Iterator[tuple[Qwen9B, SimpleNamespace]]:
+    model = Qwen9B.__new__(Qwen9B)
     engine = _recording_engine(replies)
-    model.engine, model.token_budget, model.max_prompt_tokens = engine, 100, room
+    model.engine, model.token_budget, model.max_prompt_tokens, model.enable_thinking = engine, 100, room, True
     with start_blocking_portal() as model.portal:
         yield model, engine
 
@@ -222,8 +222,8 @@ def test_vllm_grammar_engine_args_sampling_params_and_validation(monkeypatch: py
     monkeypatch.setattr(vllm.AsyncLLM, "from_engine_args", lambda args: _make_dummy_engine(args, seen_args.append))
     monkeypatch.setattr(vllm.atexit, "register", lambda _cb: None)
     monkeypatch.setattr(vllm.atexit, "unregister", lambda _cb: None)
-    with VLLM():
-        pass
+    with Qwen9B() as default_model:
+        assert default_model.enable_thinking is True and default_model.reasoning_effort == "on" and default_model.model == Qwen9B.repo
     assert seen_args[0].reasoning_parser == "qwen3"
     note_schema: dict[str, Any] = {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"], "additionalProperties": False}
     good = json.dumps({"note": "keep <tool_call> literal"})
@@ -344,7 +344,7 @@ def _record_template_call(orig_template: Callable[..., Any], sink: Callable[[dic
     return orig_template(*args, **kwargs)
 
 
-def _assert_disable_thinking_calls(model: VLLM, set_finish: Callable[[str], None], note_schema: dict[str, Any], ctx: tuple[list[SamplingParams], str]) -> None:
+def _assert_disable_thinking_calls(model: Qwen9B, set_finish: Callable[[str], None], note_schema: dict[str, Any], ctx: tuple[list[SamplingParams], str]) -> None:
     params_seen, good = ctx
     plain_reply, plain_err = model([{"role": "user", "content": "hi"}], [])
     assert plain_err is None and plain_reply.reasoning == "" and plain_reply.content == "plain answer" and plain_reply.calls == []
@@ -367,7 +367,6 @@ def _assert_disable_thinking_calls(model: VLLM, set_finish: Callable[[str], None
 
 def test_vllm_disable_thinking_plain_text_structured_outputs_and_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TINY_HARNESS_GPU_POOL", raising=False)
-    assert VLLM.__new__(VLLM).enable_thinking is True
     note_schema: dict[str, Any] = {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"], "additionalProperties": False}
     good = json.dumps({"note": "keep <tool_call> literal"})
     seen_args, template_calls = [], []
@@ -380,13 +379,13 @@ def test_vllm_disable_thinking_plain_text_structured_outputs_and_sample(monkeypa
     monkeypatch.setattr(vllm.atexit, "register", lambda _cb: None)
     monkeypatch.setattr(vllm.atexit, "unregister", lambda _cb: None)
     monkeypatch.setattr(vllm.ReasoningParserManager, "get_reasoning_parser", lambda *_a, **_kw: pytest.fail("reasoning parser called"))
-    bad_ctor: Any = VLLM
+    bad_ctor: Any = Qwen9B
     with pytest.raises(TypeError):
-        bad_ctor.__init__(object.__new__(VLLM), False)
+        bad_ctor.__init__(object.__new__(Qwen9B), False)
     with pytest.raises(AssertionError):
         bad_ctor(enable_thinking=1)
     assert seen_args == []
-    with VLLM(model="qwen9b", reasoning_effort="off") as model:
+    with Qwen9B(reasoning_effort="off") as model:
         assert not hasattr(seen_args[0], "reasoning_parser") and model.enable_thinking is False and model.reasoning_effort == "off"
         _assert_disable_thinking_calls(model, lambda value: setattr(engine, "finish", value), note_schema, (engine.params, good))
     assert template_calls and all(call.get("enable_thinking") is False and "reasoning_effort" not in call for call in template_calls)

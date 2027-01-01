@@ -10,7 +10,7 @@ from pydantic_core import ArgsKwargs
 
 from tiny_harness.agents.agent import Agent
 from tiny_harness.llms.model import Model, Reply
-from tiny_harness.llms.vllm import VLLM
+from tiny_harness.llms.vllm import Goedel8B, Qwen9B, Qwen27B
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
@@ -174,7 +174,7 @@ class ExecutionLoop:
 def _model_choice() -> Callable[[Any], Any]:
     models = Model.discover_models()
     resolve: Callable[[click.Context, click.Parameter, str], type[Model]] = lambda _ctx, _param, value: models[value]
-    return click.option("--model", type=click.Choice(tuple(models)), default=VLLM.name, show_default=True, callback=resolve)
+    return click.option("--model", type=click.Choice(tuple(models)), default=Qwen9B.name, show_default=True, callback=resolve)
 
 
 @click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
@@ -186,6 +186,7 @@ def _model_choice() -> Callable[[Any], Any]:
 def main(task: str, model: type[Model], model_id: str | None, reasoning_effort: str | None, system_prompt: str | None) -> None:
     config: dict[str, Any] = {}
     if model_id is not None:
+        assert not issubclass(model, (Qwen9B, Qwen27B, Goedel8B)), f"--model-id is not supported for pinned model {model.name}"
         config["model"] = model_id
     if reasoning_effort is not None:
         config["reasoning_effort"] = reasoning_effort
