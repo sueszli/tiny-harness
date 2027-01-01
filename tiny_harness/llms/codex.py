@@ -9,9 +9,15 @@ class Codex(HarnessWrapper, abstract=True):
     supports_images: ClassVar[bool] = True
     binary = "codex"
     auth_env = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
-    tools = ("apps", "browser_use", "browser_use_external", "computer_use", "goals", "hooks", "image_generation", "multi_agent", "plugins", "shell_tool", "sleep_tool", "tool_suggest", "unified_exec", "view_image")
+    tools = ("apps", "browser_use", "browser_use_external", "code_mode", "code_mode_host", "code_mode_only", "computer_use", "goals", "hooks", "image_generation", "multi_agent", "multi_agent_v2", "plugins", "shell_tool", "sleep_tool", "tool_suggest", "unified_exec", "view_image")
     _items = ("reasoning", "agent_message", "todo_list", "error")
     _state_spec = (".codex", ("CODEX_HOME",), "auth.json")
+
+    def _model_catalog(self, tmp: str) -> str:
+        catalog = Path(tmp).parent / "tmp" / "model_catalog.json"
+        model: dict[str, Any] = {"slug": self.model_name, "display_name": self.model_name, "default_reasoning_level": "xhigh", "supported_reasoning_levels": [{"effort": "xhigh", "description": "xhigh"}], "shell_type": "disabled", "visibility": "list", "supported_in_api": True, "priority": 1, "base_instructions": "", "supports_reasoning_summaries": False, "support_verbosity": False, "truncation_policy": {"mode": "tokens", "limit": 10000}, "supports_parallel_tool_calls": False, "context_window": self.context_window, "effective_context_window_percent": 95, "experimental_supported_tools": [], "input_modalities": ["text", "image"], "tool_mode": "direct", "multi_agent_version": "disabled", "apply_patch_tool_type": None, "supports_search_tool": False, "supports_image_detail_original": True}
+        catalog.write_text(json.dumps({"models": [model]}), encoding="utf-8")
+        return str(catalog)
 
     @override
     def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
@@ -24,7 +30,8 @@ class Codex(HarnessWrapper, abstract=True):
     @override
     def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:
         disable = [flag for feature in Codex.tools for flag in ("--disable", feature)]
-        command = [self.binary, "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", *disable, "-c", 'web_search="disabled"', "-s", "read-only", "-c", 'approval_policy="never"', "-c", "include_permissions_instructions=false", "-c", "include_environment_context=false", "-m", self.model_name, "-c", 'model_reasoning_effort="xhigh"', "-c", f"model_instructions_file={json.dumps(f'{tmp}/instructions.md')}"]
+        catalog = self._model_catalog(tmp)
+        command = [self.binary, "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--no-subagents", *disable, "-c", 'web_search="disabled"', "-s", "read-only", "-c", 'approval_policy="never"', "-c", "include_permissions_instructions=false", "-c", "include_environment_context=false", "-m", self.model_name, "-c", 'model_reasoning_effort="xhigh"', "-c", f"model_catalog_json={json.dumps(catalog)}", "-c", f"model_instructions_file={json.dumps(f'{tmp}/instructions.md')}"]
         return [*command, *(["--output-schema", f"{tmp}/schema.json"] if schema is not None else []), "Reply as your instructions say."], None
 
     @staticmethod

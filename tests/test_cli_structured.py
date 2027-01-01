@@ -181,10 +181,10 @@ def test_tool_use_is_rejected_for_antigravity_codex_and_pi(tmp_path: Path, monke
     assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     for event_type in ("item.started", "item.updated", "item.completed"):
-        events = _codex_events(payload, extra=({"type": event_type, "item": {"type": "command_execution"}},))
-        _emit(tmp_path, monkeypatch, "codex", *events)
-        reply, err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
-        assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
+        for bad_item in ({"type": "command_execution"}, {"type": "tool_call", "id": "call_1", "tool": "exec"}):
+            _emit(tmp_path, monkeypatch, "codex", *_codex_events(payload, extra=({"type": event_type, "item": bad_item},)))
+            reply, err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+            assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
 
     valid = _pi_end(payload)
     for bad in ([{"type": "tool_execution_start"}, valid], [{"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start"}}, valid], [_pi_end(payload, reason="toolUse")], [{"type": "message_end", "message": {"role": "assistant", "provider": "openai", "model": PiAstraLow.model_name, "stopReason": "stop", "content": [{"type": "toolCall"}]}}, valid], [{"type": "message_end", "message": {"role": "toolResult"}}, valid]):
@@ -520,3 +520,21 @@ def test_codex_attaches_ephemeral_png_images_and_enforces_limits(tmp_path: Path,
     cli.max_prompt_tokens = 1500
     _, tok_err = cli([{"role": "user", "content": "tok", "images": (("p1", png1),)}], [], response_grammar=_C.SCHEMA)
     assert count_err == bytes_err == tok_err == CodexSol.context_full_error and not record.exists()
+
+
+def test_codex_disables_code_mode_and_writes_ephemeral_no_tool_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record, events = tmp_path / "codex_catalog.json", _codex_events('{"answer":"ok"}')
+    stub = f"import json, os, sys\nfrom pathlib import Path\nargv = sys.argv[1:]\ncfg = [argv[i + 1] for i, a in enumerate(argv) if a == '-c']\ncat_arg = next(v for v in cfg if v.startswith('model_catalog_json='))\ncat_path = json.loads(cat_arg.split('=', 1)[1])\nPath({str(record)!r}).write_text(json.dumps({{'argv': argv, 'cwd': os.getcwd(), 'home': os.environ['HOME'], 'tmpdir': os.environ['TMPDIR'], 'catalog_path': cat_path, 'catalog': json.loads(Path(cat_path).read_text(encoding='utf-8'))}}), encoding='utf-8')\nfor event in {events!r}:\n    print(json.dumps(event))\n"
+    _install_stub(tmp_path, monkeypatch, "codex", stub)
+    reply, err = CodexSol(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "ok"}
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    argv, cat_path = seen["argv"], Path(seen["catalog_path"])
+    disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
+    assert "--no-subagents" in argv and {"code_mode", "code_mode_host", "code_mode_only", "multi_agent_v2"} <= disabled
+    assert cat_path.is_relative_to(Path(seen["tmpdir"])) and not cat_path.is_relative_to(Path(seen["cwd"])) and not cat_path.is_relative_to(Path(seen["home"])) and not cat_path.exists()
+    models = seen["catalog"]["models"]
+    assert len(models) == 1
+    spec = models[0]
+    assert spec["slug"] == CodexSol.model_name and spec["context_window"] == CodexSol.context_window
+    assert spec["tool_mode"] == "direct" and spec["shell_type"] == "disabled" and spec["multi_agent_version"] == "disabled" and spec["apply_patch_tool_type"] is None and spec["experimental_supported_tools"] == [] and spec["supports_search_tool"] is False and spec["input_modalities"] == ["text", "image"]
