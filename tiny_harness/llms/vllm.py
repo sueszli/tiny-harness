@@ -1,12 +1,10 @@
 import asyncio
 import atexit
-import importlib.resources
 import io
 import json
 import math
 import os
 import threading
-import tomllib
 from contextlib import ExitStack
 from typing import Any, ClassVar, Literal, cast, override
 from uuid import uuid4
@@ -40,8 +38,24 @@ class VLLM(Model):
     _strip_think: bool | None = None
 
     @staticmethod
+    def _checkpoints() -> dict[str, dict[str, Any]]:
+        qwen9b: dict[str, Any] = {"repo": "RedHatAI/Qwen3.5-9B-quantized.w8a8", "revision": "4257ccf0e5c6f87246fd96ea2e4fb16817101558"}
+        qwen9b.update(max_model_len=32768, max_tokens=8192, max_num_seqs=8, max_images=4)
+        qwen9b.update(gpu_memory_utilization=0.85, enforce_eager=True, strip_think=True)
+
+        qwen27b: dict[str, Any] = {"repo": "Qwen/Qwen3.8-27B", "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0"}
+        qwen27b.update(max_model_len=262144, max_tokens=32768, max_num_seqs=None, max_images=8)
+        qwen27b.update(gpu_memory_utilization=0.92, enforce_eager=False, strip_think=True)
+
+        goedel8b: dict[str, Any] = {"repo": "Goedel-LM/Goedel-Code-Prover-8B", "revision": "858f3b5e04bf24aca3a1a113ea1889a4de9ed4ef"}
+        goedel8b.update(max_model_len=8192, max_tokens=4096, max_num_seqs=1, max_images=0)
+        goedel8b.update(gpu_memory_utilization=0.88, enforce_eager=True, strip_think=False)
+
+        return {"qwen9b": qwen9b, "qwen27b": qwen27b, "goedel8b": goedel8b}
+
+    @staticmethod
     def _checkpoint(model: object) -> dict[str, Any]:
-        checkpoints = tomllib.loads(importlib.resources.files("tiny_harness.llms").joinpath("vllm.toml").read_text(encoding="utf-8"))
+        checkpoints = VLLM._checkpoints()
         if model is None:
             return checkpoints[VLLM.default_model]
         assert isinstance(model, str), "vLLM model must be a non-empty string"
