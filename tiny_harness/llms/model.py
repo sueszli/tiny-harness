@@ -9,7 +9,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from subprocess import Popen
@@ -433,147 +433,20 @@ class HarnessWrapper(Model, abstract=True):
             staged.append((label, path))
         return staged
 
+    @staticmethod
+    def _native_images(_stack: ExitStack, _cwd: Path, _env: dict[str, str], _request: tuple[str, str | None, tuple[tuple[str, bytes], ...], float], _cleanup: Callable[[Popen[bytes]], None], /) -> tuple[Reply, str | None] | None:
+        return None
+
     def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
         assert not images, f"{self.binary} does not support images"
         return command, instructions
-
-    @staticmethod
-    def _rpc_session(_ctx: tuple[Path, dict[str, str], str, str | None], _images: tuple[tuple[str, bytes], ...], /) -> tuple[list[str], Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None]] | None:
-        return None
-
-    @staticmethod
-    def _rpc_close_in(poll: select.poll, stdin: IO[bytes], in_fd: int, flags: tuple[bool, bool]) -> tuple[bool, bool]:
-        in_open, in_reg = flags
-        if in_reg:
-            poll.unregister(in_fd)
-        if in_open:
-            with suppress(OSError):
-                stdin.close()
-        return False, False
-
-    @staticmethod
-    def _rpc_queue_in(handles: tuple[select.poll, IO[bytes], int], in_state: tuple[bytes, int, bool, bool, bool], data: bytes, want_close: bool) -> tuple[bytes, int, bool, bool, bool]:
-        poll, stdin, in_fd = handles
-        pending, offset, close_in, in_open, in_reg = in_state
-        close_in = close_in or want_close
-        if data and in_open:
-            pending = pending[offset:] + data
-            offset = 0
-            if not in_reg:
-                poll.register(in_fd, select.POLLOUT)
-                in_reg = True
-        if close_in and in_open and offset >= len(pending):
-            in_open, in_reg = HarnessWrapper._rpc_close_in(poll, stdin, in_fd, (in_open, in_reg))
-        return pending, offset, close_in, in_open, in_reg
-
-    @staticmethod
-    def _rpc_flush_in(handles: tuple[select.poll, IO[bytes], int], state: tuple[bytes, int, bool, bool, bool], revents: int) -> tuple[bytes, int, bool, bool, bool]:
-        poll, stdin, in_fd = handles
-        pending, offset, close_in, in_open, in_reg = state
-        if not in_open:
-            return state
-        if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
-            in_open, in_reg = HarnessWrapper._rpc_close_in(poll, stdin, in_fd, (in_open, in_reg))
-            return b"", 0, close_in, in_open, in_reg
-        try:
-            written = os.write(in_fd, memoryview(pending)[offset : offset + 65536])
-        except BlockingIOError:
-            return state
-        except BrokenPipeError:
-            in_open, in_reg = HarnessWrapper._rpc_close_in(poll, stdin, in_fd, (in_open, in_reg))
-            return b"", 0, close_in, in_open, in_reg
-        offset += written
-        if offset < len(pending):
-            return pending, offset, close_in, in_open, in_reg
-        if close_in:
-            in_open, in_reg = HarnessWrapper._rpc_close_in(poll, stdin, in_fd, (in_open, in_reg))
-            return b"", 0, True, in_open, in_reg
-        poll.unregister(in_fd)
-        return b"", 0, False, in_open, False
-
-    @staticmethod
-    def _rpc_feed_lines(driver: Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None], buf: bytes, in_state: tuple[bytes, int, bool, bool, bool], handles: tuple[select.poll, IO[bytes], int]) -> tuple[bytes, tuple[bytes, int, bool, bool, bool]]:
-        current, state = buf, in_state
-        while (nl := current.find(b"\n")) != -1:
-            line, current = current[: nl + 1], current[nl + 1 :]
-            data, want_close, _ = driver.send(line)
-            state = HarnessWrapper._rpc_queue_in(handles, state, data, want_close)
-        return current, state
-
-    @staticmethod
-    def _rpc_read_out(driver: Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None], chunk: bytes, out_state: tuple[bytes, bytes, tuple[bytes, int, bool, bool, bool]], handles: tuple[select.poll, IO[bytes], int]) -> tuple[bytes, bytes, tuple[bytes, int, bool, bool, bool]]:
-        out_buf, out_tail, in_state = out_state
-        if not chunk:
-            if out_buf:
-                data, want_close, _ = driver.send(out_buf)
-                in_state = HarnessWrapper._rpc_queue_in(handles, in_state, data, want_close)
-            return b"", out_tail, in_state
-        out_tail = (out_tail + chunk)[-500:]
-        out_buf, in_state = HarnessWrapper._rpc_feed_lines(driver, out_buf + chunk, in_state, handles)
-        return out_buf, out_tail, in_state
-
-    @staticmethod
-    def _rpc_step(handles: tuple[select.poll, IO[bytes], int, int], driver: Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None], state: tuple[dict[int, int], bytes, bytes, bytes, tuple[bytes, int, bool, bool, bool]], wait: float) -> tuple[tuple[dict[int, int], bytes, bytes, bytes, tuple[bytes, int, bool, bool, bool]], bool, bool]:
-        poll, stdin, in_fd, out_fd = handles
-        remaining, out_buf, out_tail, err, in_state = state
-        updated = dict(remaining)
-        events = poll.poll(max(0, min(wait * 1000, 50)))
-        for fd, revents in events:
-            if fd == in_fd:
-                in_state = HarnessWrapper._rpc_flush_in((poll, stdin, in_fd), in_state, revents)
-                continue
-            chunk = os.read(fd, min(65536, updated[fd] + 1))
-            updated[fd] -= len(chunk)
-            if updated[fd] < 0:
-                return (updated, out_buf, out_tail, err, in_state), True, True
-            if not chunk:
-                poll.unregister(fd)
-                del updated[fd]
-            if fd == out_fd:
-                out_buf, out_tail, in_state = HarnessWrapper._rpc_read_out(driver, chunk, (out_buf, out_tail, in_state), (poll, stdin, in_fd))
-            else:
-                err = (err + chunk)[-4096:]
-        return (updated, out_buf, out_tail, err, in_state), False, bool(events)
-
-    def _finish_rpc(self, code: int | None, tails: tuple[bytes, bytes], driver: Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None]) -> tuple[Reply, str | None]:
-        stdout, stderr = tails[0].decode("utf-8", errors="replace"), tails[1].decode("utf-8", errors="replace")
-        assert code == 0, f"{self.binary} failed: {stdout}{stderr[-500:]}"
-        _, _, final = driver.send(None)
-        assert final is not None, f"{self.binary} failed: missing response"
-        reply, err_msg = final
-        return reply, self.cut_off_error if reply.error == "length" else err_msg
-
-    def _run_rpc(self, stack: ExitStack, run_ctx: tuple[Path, dict[str, str], float], session: tuple[list[str], Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None]]) -> tuple[Reply, str | None]:
-        (cwd, env, deadline), (command, driver) = run_ctx, session
-        process = stack.enter_context(Popen(command, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env))
-        stack.callback(HarnessWrapper._kill_group, process)
-        assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-        in_fd, out_fd, err_fd = process.stdin.fileno(), process.stdout.fileno(), process.stderr.fileno()
-        os.set_blocking(in_fd, False)
-        poll = select.poll()
-        poll.register(out_fd, select.POLLIN)
-        poll.register(err_fd, select.POLLIN)
-        in_state = HarnessWrapper._rpc_queue_in((poll, process.stdin, in_fd), (b"", 0, False, True, False), *next(driver)[:2])
-        state: tuple[dict[int, int], bytes, bytes, bytes, tuple[bytes, int, bool, bool, bool]] = ({out_fd: self.max_output, err_fd: self.max_output}, b"", b"", b"", in_state)
-        while state[0] or process.returncode is None:
-            done, deadline = self._reap_if_exited(process, bool(state[0]), deadline)
-            if done:
-                break
-            wait = deadline - time.monotonic()
-            state, overflow, had_events = HarnessWrapper._rpc_step((poll, process.stdin, in_fd, out_fd), driver, state, wait)
-            if overflow:
-                return Reply(error="length"), f"{self.binary} failed: output exceeded {self.max_output} bytes"
-            if wait <= 0 and (process.returncode is None or not had_events):
-                assert process.returncode is not None and out_fd not in state[0], f"{self.binary} failed: timed out after {self.timeout} seconds"
-                break
-        return self._finish_rpc(process.returncode, (state[2], state[3]), driver)
 
     def _execute_cli(self, instructions: str, schema: str | None, images: tuple[tuple[str, bytes], ...] = ()) -> tuple[Reply, str | None]:
         assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
         with ExitStack() as stack:
             cwd, tmpdir, env = self._isolated(stack)
-            if (session := self._rpc_session((cwd, env, instructions, schema), images)) is not None:
-                return self._run_rpc(stack, (cwd, env, time.monotonic() + self.timeout), session)
+            if images and (native := self._native_images(stack, cwd, env, (instructions, schema, images, time.monotonic() + self.timeout), HarnessWrapper._kill_group)) is not None:
+                return native
             command, stdin = self._command(str(cwd), instructions, schema)
             command, final_instructions = self._attach_images(command, instructions, HarnessWrapper._stage_images(tmpdir, images))
             if stdin is None:

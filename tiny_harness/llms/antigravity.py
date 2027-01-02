@@ -1,13 +1,93 @@
 import base64
 import json
 import os
-from collections.abc import Generator
+import select
+import subprocess
+import time
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Any, ClassVar, cast, override
+from subprocess import Popen
+from typing import Any, ClassVar, override
 
 import jsonyx
 
 from tiny_harness.llms.model import HarnessWrapper, Reply
+
+
+class _AcpPipe:
+    def __init__(self, process: Popen[bytes], deadline: float, limit: int, binary: str, timeout: float) -> None:
+        assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+        os.set_blocking(process.stdin.fileno(), False)
+        self.process, self.deadline, self.binary = process, deadline, binary
+        self.timeout_error = f"{binary} failed: timed out after {timeout} seconds"
+        self.in_fd, self.out_fd = process.stdin.fileno(), process.stdout.fileno()
+        self.budget = {self.out_fd: limit, process.stderr.fileno(): limit}
+        self.send, self.recv, self.tail, self.text = memoryview(b""), b"", b"", ""
+
+    def _flush(self) -> None:
+        try:
+            self.send = self.send[os.write(self.in_fd, self.send[:65536]) :]
+        except BlockingIOError:
+            pass
+        except BrokenPipeError:
+            self.send = memoryview(b"")
+
+    def _read(self, fd: int) -> bool:
+        chunk = os.read(fd, min(65536, self.budget[fd] + 1))
+        budget = {**self.budget, fd: self.budget[fd] - len(chunk)}
+        if not chunk:
+            del budget[fd]
+        self.budget = budget
+        if fd == self.out_fd:
+            self.recv = self.recv + chunk
+        else:
+            self.tail = (self.tail + chunk)[-4096:]
+        return budget.get(fd, 0) < 0
+
+    def failure(self) -> str:
+        return f"{self.binary} failed: {self.tail.decode('utf-8', errors='replace')}"
+
+    def write(self, data: bytes) -> None:
+        assert not self.send, f"{self.binary} failed: previous ACP request was not flushed"
+        self.send = memoryview(data)
+
+    def keep(self, chunk: str) -> None:
+        self.text = self.text + chunk
+
+    def readline(self) -> bytes | None:
+        while (nl := self.recv.find(b"\n")) < 0 and self.budget:
+            wait = self.deadline - time.monotonic()
+            assert wait > 0, self.timeout_error
+            poll = select.poll()
+            for fd in self.budget:
+                poll.register(fd, select.POLLIN)
+            if self.send:
+                poll.register(self.in_fd, select.POLLOUT)
+            for fd, _ in poll.poll(min(wait, 1) * 1000):
+                if fd == self.in_fd:
+                    self._flush()
+                elif self._read(fd):
+                    return None
+        line = self.recv[: nl + 1]
+        self.recv = self.recv[nl + 1 :]
+        return line
+
+    def finish(self) -> bool:
+        assert self.process.stdin is not None
+        with suppress(OSError):
+            self.process.stdin.close()
+        line: bytes | None = b"\n"
+        while line:
+            line = self.readline()
+        if line is None:
+            return False
+        try:
+            code = self.process.wait(timeout=max(0.0, self.deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            assert False, self.timeout_error
+        assert code == 0, self.failure()
+        return True
 
 
 class Antigravity(HarnessWrapper):
@@ -115,35 +195,17 @@ class Antigravity(HarnessWrapper):
         return text
 
     @staticmethod
-    def _acp_response(msg: dict[str, Any], state: tuple[int, str | None], model: str, ctx: tuple[str, list[dict[str, str]]]) -> tuple[int, str | None, dict[str, Any] | None, bytes, bool]:
-        (stage, sid), (cwd_str, prompt_blocks) = state, ctx
-        assert msg.get("id") == stage, "antigravity failed: unexpected ACP response id"
+    def _acp_result(msg: dict[str, Any], req_id: int) -> dict[str, Any]:
+        assert msg.get("id") == req_id, "antigravity failed: unexpected ACP response id"
         if "error" in msg:
             err = msg["error"]
-            detail = err.get("message") if isinstance(err, dict) else err
-            assert False, f"antigravity failed: {detail}"
+            assert False, f"antigravity failed: {err.get('message') if isinstance(err, dict) else err}"
         res = msg.get("result")
         assert isinstance(res, dict), "antigravity failed: invalid ACP result"
-        match stage:
-            case 1:
-                caps = res.get("agentCapabilities")
-                prompt_caps = caps.get("promptCapabilities") if isinstance(caps, dict) else None
-                assert isinstance(prompt_caps, dict) and prompt_caps.get("image") is True, "antigravity failed: ACP server does not support image inputs"
-                return 2, None, None, Antigravity._acp_encode(2, "session/new", {"cwd": cwd_str, "mcpServers": []}), False
-            case 2:
-                next_sid = res.get("sessionId")
-                assert isinstance(next_sid, str) and next_sid, "antigravity failed: invalid ACP sessionId"
-                return 3, next_sid, None, Antigravity._acp_encode(3, "session/set_model", {"sessionId": next_sid, "modelId": model}), False
-            case 3:
-                assert sid is not None, "antigravity failed: missing ACP sessionId"
-                return 4, sid, None, Antigravity._acp_encode(4, "session/prompt", {"sessionId": sid, "prompt": prompt_blocks}), False
-            case 4:
-                return 5, sid, res, b"", True
-        assert False, "antigravity failed: unexpected ACP response"
+        return res
 
     @staticmethod
-    def _acp_finish(result: dict[str, Any] | None, chunks: list[str]) -> tuple[Reply, str | None]:
-        assert result is not None, "antigravity failed: missing ACP result"
+    def _acp_finish(result: dict[str, Any], text: str) -> tuple[Reply, str | None]:
         stop_reason = result.get("stopReason")
         cut = stop_reason == "max_tokens"
         assert cut or stop_reason == "end_turn", f"antigravity failed: {stop_reason}"
@@ -153,40 +215,53 @@ class Antigravity(HarnessWrapper):
             tokens = raw_usage.get("outputTokens") if isinstance(raw_usage, dict) else None
             assert type(tokens) is int and tokens >= 0, "agy failed: invalid usage"
             usage = {"completion_tokens": tokens}
-        return Reply("", "".join(chunks), [], usage, result.get("model"), "length" if cut else None), None
+        return Reply("", text, [], usage, result.get("model"), "length" if cut else None), None
 
     @staticmethod
-    def _acp_driver(model: str, cwd: Path, prompt_blocks: list[dict[str, str]]) -> Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None]:
-        stage, session_id, result = 1, cast(str | None, None), cast(dict[str, Any] | None, None)
-        chunks: list[str] = []
-        out, close_in = Antigravity._acp_encode(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}}), False
-        while True:
-            line = yield out, close_in, None
-            if line is None:
-                yield b"", True, Antigravity._acp_finish(result, chunks)
-                return
+    def _acp_call(pipe: _AcpPipe, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        pipe.write(Antigravity._acp_encode(req_id, method, params))
+        while (line := pipe.readline()) is not None:
+            assert line, pipe.failure()
             if not line.strip():
-                out, close_in = b"", False
                 continue
             msg = jsonyx.loads(line)
             assert isinstance(msg, dict), "antigravity failed: invalid ACP message"
             assert not ("method" in msg and "id" in msg), f"antigravity failed: it used its own tools: {[msg.get('method')]}"
-            if "method" in msg:
-                chunk = Antigravity._acp_update(msg, stage, session_id)
-                chunks.extend((chunk,) if chunk is not None else ())
-                out, close_in = b"", False
-                continue
-            stage, session_id, next_res, out, close_in = Antigravity._acp_response(msg, (stage, session_id), model, (str(cwd), prompt_blocks))
-            result = result if next_res is None else next_res
+            if "method" not in msg:
+                return Antigravity._acp_result(msg, req_id)
+            if (chunk := Antigravity._acp_update(msg, req_id, params.get("sessionId"))) is not None:
+                pipe.keep(chunk)
+        return None
+
+    def _acp_session(self, pipe: _AcpPipe, cwd: Path, blocks: list[dict[str, str]]) -> dict[str, Any] | None:
+        init = Antigravity._acp_call(pipe, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        if init is None:
+            return None
+        caps = init.get("agentCapabilities")
+        prompt_caps = caps.get("promptCapabilities") if isinstance(caps, dict) else None
+        assert isinstance(prompt_caps, dict) and prompt_caps.get("image") is True, "antigravity failed: ACP server does not support image inputs"
+        new = Antigravity._acp_call(pipe, 2, "session/new", {"cwd": str(cwd), "mcpServers": []})
+        if new is None:
+            return None
+        sid = new.get("sessionId")
+        assert isinstance(sid, str) and sid, "antigravity failed: invalid ACP sessionId"
+        if Antigravity._acp_call(pipe, 3, "session/set_model", {"sessionId": sid, "modelId": self.model}) is None:
+            return None
+        return Antigravity._acp_call(pipe, 4, "session/prompt", {"sessionId": sid, "prompt": blocks})
 
     @override
-    def _rpc_session(self, ctx: tuple[Path, dict[str, str], str, str | None], images: tuple[tuple[str, bytes], ...]) -> tuple[list[str], Generator[tuple[bytes, bool, tuple[Reply, str | None] | None], bytes | None, None]] | None:
-        if not images:
-            return None
-        cwd, env, instructions, schema = ctx
+    def _native_images(self, stack: ExitStack, cwd: Path, env: dict[str, str], request: tuple[str, str | None, tuple[tuple[str, bytes], ...], float], cleanup: Callable[[Popen[bytes]], None], /) -> tuple[Reply, str | None] | None:
+        instructions, schema, images, deadline = request
         (Path(env["ANTIGRAVITY_APP_DATA_DIR"]) / "settings.json").write_text(self._deny, encoding="utf-8")
         command = [self.binary, "acp", "--stdio", "--sandbox", "--include-default-customizations=false"]
-        return command, Antigravity._acp_driver(self.model, cwd, Antigravity._acp_prompt(instructions, schema, images))
+        process = stack.enter_context(Popen(command, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env))
+        stack.callback(cleanup, process)
+        pipe = _AcpPipe(process, deadline, self.max_output, self.binary, self.timeout)
+        result = self._acp_session(pipe, cwd, Antigravity._acp_prompt(instructions, schema, images))
+        if result is None or not pipe.finish():
+            return Reply(error="length"), f"{self.binary} failed: output exceeded {self.max_output} bytes"
+        reply, err = Antigravity._acp_finish(result, pipe.text)
+        return reply, self.cut_off_error if reply.error == "length" else err
 
     @override
     def __init__(self, *, model: str | None = None, reasoning_effort: str | None = None, timeout: float | None = None, max_output: int | None = None) -> None:
