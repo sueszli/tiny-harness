@@ -119,5 +119,5 @@ def test_single_agent_modules_use_pascal_case_class_names() -> None:
             checked.append(path.stem)
         elif len(subclasses) > 1:
             multi.append(path.stem)
-    assert {"lean_author", "lean_prover", "velvet_author"} <= set(checked)
+    assert {"lean_author", "lean_prover", "python_author", "velvet_author"} <= set(checked)
     assert not multi
