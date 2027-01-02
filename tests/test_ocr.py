@@ -352,6 +352,12 @@ def test_standalone_cli_and_default_path_without_jsonyx(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+def test_non_ocr_imports_work_with_ocr_modules_blocked() -> None:
+    script = "import sys\nblocked = ('tiny_harness.utils.ocr', 'tiny_harness.ocr', 'paddle', 'paddleocr', 'pypdfium2')\nfor name in blocked:\n    sys.modules[name] = None\nimport tiny_harness\nimport tiny_harness.llms.openai as openai_mod\nimport tiny_harness.main as main_mod\nassert not hasattr(tiny_harness, 'nonexistent')\nassert openai_mod.Openai is not None and main_mod.ExecutionLoop is not None and main_mod.main is not None\nassert all(sys.modules[name] is None for name in blocked)\n"
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_targeted_review_unchanged_and_validation_errors_before_ocr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf = tmp_path / "val.pdf"
     pages = _make_real_pdf(pdf)

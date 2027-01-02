@@ -1,3 +1,4 @@
+import importlib
 import inspect
 import json
 from collections.abc import Callable, Collection, Iterator
@@ -16,7 +17,6 @@ from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.read import Read
 from tiny_harness.tools.tool import Tool, discover_tools
-from tiny_harness.utils.ocr import PdfOcr
 
 
 class _Step:
@@ -193,13 +193,14 @@ def _build_model(model: type[Model], model_id: str | None, reasoning_effort: str
 
 def _run_ocr(pdf: Path, output: Path | None, text_only: bool, model_cfg: tuple[type[Model] | None, str | None, str | None]) -> None:
     model, model_id, reasoning_effort = model_cfg
+    pdf_ocr: Any = importlib.import_module("tiny_harness.utils.ocr").PdfOcr
     if model is None:
         assert model_id is None and reasoning_effort is None, "--model-id and --reasoning-effort require --model with --ocr"
-        click.echo(str(PdfOcr(pdf, output, text_only=text_only)))
+        click.echo(str(pdf_ocr(pdf, output, text_only=text_only)))
         return
     assert model.supports_images or issubclass(model, (Qwen9B, Qwen27B)), f"model {model.name} does not support images"
     with _build_model(model, model_id, reasoning_effort) as chosen:
-        click.echo(str(PdfOcr(pdf, output, reviewer=chosen, text_only=text_only)))
+        click.echo(str(pdf_ocr(pdf, output, reviewer=chosen, text_only=text_only)))
 
 
 @click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
