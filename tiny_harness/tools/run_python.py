@@ -110,7 +110,7 @@ class EvalPython(Tool):
                         return (list if kind == "list" else tuple)(decode(x) for x in tag["v"])
                     raise ValueError(kind)
 
-                path, symbol, start, end, payload_path = sys.argv[1:6]
+                path, function_name, start, end, payload_path = sys.argv[1:6]
                 with open(payload_path, "r", encoding="utf-8") as fh:
                     raw_cases = json.load(fh)
                 os.unlink(payload_path)
@@ -122,12 +122,12 @@ class EvalPython(Tool):
                 results = []
                 try:
                     ns = runpy.run_path(path)
-                    if symbol not in ns:
-                        error = f"symbol not found: {symbol}"
-                    elif not callable(ns[symbol]):
-                        error = f"symbol is not callable: {symbol}"
+                    if function_name not in ns:
+                        error = f"function_name not found: {function_name}"
+                    elif not callable(ns[function_name]):
+                        error = f"function_name is not callable: {function_name}"
                     else:
-                        fn = ns[symbol]
+                        fn = ns[function_name]
                         for args in cases:
                             try:
                                 ret = fn(*args)
@@ -285,12 +285,12 @@ class EvalPython(Tool):
             return EvalPython._fail("fail", r_err or "invalid results")
         return {"status": "ok", "execution_mode": "bwrap", "results": parsed, "reason": None}
 
-    def __new__(cls, source: str, symbol: str, cases: Sequence[tuple[Any, ...]], timeout: Annotated[float, Field(strict=True, gt=0, le=600)] = _default_timeout) -> dict[str, Any]:
+    def __new__(cls, source: str, function_name: str, cases: Sequence[tuple[Any, ...]], timeout: Annotated[float, Field(strict=True, gt=0, le=600)] = _default_timeout) -> dict[str, Any]:
         assert type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0, "timeout must be positive and finite"
         if type(source) is not str or "\0" in source:
             return cls._fail("fail", "source must be a string without NUL bytes")
-        if type(symbol) is not str or not symbol.isidentifier():
-            return cls._fail("fail", "symbol must be a valid Python identifier")
+        if type(function_name) is not str or not function_name.isidentifier():
+            return cls._fail("fail", "function_name must be a valid Python identifier")
         encoded = cls._encode_cases(cases)
         if encoded is None:
             return cls._fail("fail", "unsupported argument type for sandboxed Python")
@@ -300,7 +300,7 @@ class EvalPython(Tool):
             with Sandbox(temporary=True, prefix="eval-python-", uv=True) as sandbox:
                 (sandbox.cwd / "entry.py").write_text(source, encoding="utf-8")
                 (sandbox.cwd / "cases.json").write_text(json.dumps(encoded), encoding="utf-8")
-                code, out = sandbox([*RunPython.UV_RUN, "-", "entry.py", symbol, start, end, "cases.json"], timeout, cls._output_limit, stdin=cls._runner.encode("utf-8"))
+                code, out = sandbox([*RunPython.UV_RUN, "-", "entry.py", function_name, start, end, "cases.json"], timeout, cls._output_limit, stdin=cls._runner.encode("utf-8"))
                 cwd = sandbox.cwd
         except (AssertionError, OSError):
             return cls._fail("infra", "Python runner unavailable")
