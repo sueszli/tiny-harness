@@ -1,9 +1,7 @@
-import importlib
 import inspect
 import json
 from collections.abc import Callable, Collection, Iterator
 from functools import partial
-from pathlib import Path
 from typing import Any, Self
 
 import click
@@ -175,11 +173,17 @@ class ExecutionLoop:
 
 def _model_choice() -> Callable[[Any], Any]:
     models = Model.discover_models()
-    resolve: Callable[[click.Context, click.Parameter, str | None], type[Model] | None] = lambda _ctx, _param, value: None if value is None else models[value]
-    return click.option("--model", type=click.Choice(tuple(models)), default=None, callback=resolve)
+    resolve: Callable[[click.Context, click.Parameter, str], type[Model]] = lambda _ctx, _param, value: models[value]
+    return click.option("--model", type=click.Choice(tuple(models)), default=Qwen9B.name, show_default=True, callback=resolve)
 
 
-def _build_model(model: type[Model], model_id: str | None, reasoning_effort: str | None) -> Model:
+@click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
+@click.argument("task", type=str)
+@_model_choice()
+@click.option("--model-id", type=str, default=None)
+@click.option("--reasoning-effort", type=str, default=None)
+@click.option("--system-prompt", type=str, default=None)
+def main(task: str, model: type[Model], model_id: str | None, reasoning_effort: str | None, system_prompt: str | None) -> None:
     config: dict[str, Any] = {}
     if model_id is not None:
         assert not issubclass(model, (Qwen9B, Qwen27B, Goedel8B)), f"--model-id is not supported for pinned model {model.name}"
@@ -188,39 +192,6 @@ def _build_model(model: type[Model], model_id: str | None, reasoning_effort: str
         config["reasoning_effort"] = reasoning_effort
     chosen = model(**config)
     assert isinstance(chosen, Model)
-    return chosen
-
-
-def _run_ocr(pdf: Path, output: Path | None, text_only: bool, model_cfg: tuple[type[Model] | None, str | None, str | None]) -> None:
-    model, model_id, reasoning_effort = model_cfg
-    pdf_ocr: Any = importlib.import_module("tiny_harness.utils.ocr").PdfOcr
-    if model is None:
-        assert model_id is None and reasoning_effort is None, "--model-id and --reasoning-effort require --model with --ocr"
-        click.echo(str(pdf_ocr(pdf, output, text_only=text_only)))
-        return
-    assert model.supports_images or issubclass(model, (Qwen9B, Qwen27B)), f"model {model.name} does not support images"
-    with _build_model(model, model_id, reasoning_effort) as chosen:
-        click.echo(str(pdf_ocr(pdf, output, reviewer=chosen, text_only=text_only)))
-
-
-@click.command(name="python -m tiny_harness.main", context_settings={"help_option_names": ["-h", "--help"]})
-@click.argument("task", type=str, required=False, default=None)
-@click.option("--ocr", type=click.Path(path_type=Path), default=None)
-@click.option("-o", "--output", type=click.Path(path_type=Path), default=None)
-@click.option("--text-only", is_flag=True, default=False)
-@_model_choice()
-@click.option("--model-id", type=str, default=None)
-@click.option("--reasoning-effort", type=str, default=None)
-@click.option("--system-prompt", type=str, default=None)
-def main(task: str | None, ocr: Path | None, output: Path | None, text_only: bool, model: type[Model] | None, model_id: str | None, reasoning_effort: str | None, system_prompt: str | None) -> None:
-    if ocr is not None:
-        assert task is None, "cannot combine task with --ocr"
-        assert system_prompt is None, "--system-prompt is not supported with --ocr"
-        _run_ocr(ocr, output, text_only, (model, model_id, reasoning_effort))
-        return
-    assert task is not None, "provide a task or --ocr PDF"
-    assert output is None and not text_only, "--output and --text-only require --ocr"
-    chosen = _build_model(Qwen9B if model is None else model, model_id, reasoning_effort)
     with Sandbox(temporary=True, prefix="harness-") as sandbox:
         print(f"working in {sandbox.cwd}", flush=True)
         for step in ExecutionLoop(chosen, task, sandbox, system_prompt=system_prompt):
