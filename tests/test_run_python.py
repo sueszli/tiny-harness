@@ -171,19 +171,19 @@ def test_eval_python_failures_timeout_and_infra(tmp_path: Path, monkeypatch: pyt
 
 
 def test_sandbox_uv_mount_is_opt_in_and_binds_only_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, host_bin, unused_cache = tmp_path / "work", tmp_path / "host-bin", tmp_path / "unused-cache"
+    work.mkdir()
+    host_bin.mkdir()
     with patch("subprocess.Popen", wraps=subprocess.Popen) as launch:
-        assert Sandbox(tmp_path)(["true"], 5) == (0, b"")
+        assert Sandbox(work)(["true"], 5) == (0, b"")
     assert "/opt/uv/bin/uv" not in launch.call_args.args[0]
     real_uv = Path(shutil.which("uv") or Path.home() / ".local/bin/uv").resolve(strict=True)
-    host_bin = tmp_path / "host-bin"
-    host_bin.mkdir()
     (host_bin / "uv").symlink_to(real_uv)
     sibling = host_bin / "sibling-secret"
     sibling.write_text("secret", encoding="utf-8")
-    unused_cache = tmp_path / "unused-cache"
     monkeypatch.setenv("PATH", str(host_bin))
     monkeypatch.setenv("TINY_HARNESS_CACHE_DIR", str(unused_cache))
-    with patch("subprocess.Popen", wraps=subprocess.Popen) as launch, Sandbox(tmp_path, uv=True) as box:
+    with patch("subprocess.Popen", wraps=subprocess.Popen) as launch, Sandbox(work, uv=True) as box:
         code, out = box(["/opt/uv/bin/uv", "--version"], 5)
         check_code, check_out = box(["bash", "-c", f'[[ "$(ls -A /opt/uv/bin)" == uv && ! -e {str(sibling)!r} ]]'], 5)
     argv = launch.call_args_list[0].args[0]
@@ -191,10 +191,10 @@ def test_sandbox_uv_mount_is_opt_in_and_binds_only_executable(tmp_path: Path, mo
     assert code == 0 and b"uv " in out and check_code == 0 and check_out == b""
     assert argv[idx - 2 : idx + 1] == ["--ro-bind", str(real_uv), "/opt/uv/bin/uv"] and not unused_cache.exists()
     monkeypatch.setenv("PATH", "")
-    assert Sandbox(tmp_path, uv=True)(["/opt/uv/bin/uv", "--version"], 5)[0] == 0
+    assert Sandbox(work, uv=True)(["/opt/uv/bin/uv", "--version"], 5)[0] == 0
     monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     with pytest.raises(AssertionError, match="uv executable unavailable"):
-        Sandbox(tmp_path, uv=True)(["true"], 5)
+        Sandbox(work, uv=True)(["true"], 5)
 
 
 def test_execution_loop_dispatches_run_python_and_eval_python(tmp_path: Path) -> None:
