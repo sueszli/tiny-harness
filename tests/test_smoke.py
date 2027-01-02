@@ -61,7 +61,7 @@ def test_package_resources_and_discovery() -> None:
     pin = (resources / "lean-toolchain").read_text(encoding="utf-8").strip()
     assert pin.startswith("leanprover/lean4:v")
     tool_names = {tool.name for tool in discover_tools()}
-    expected = {"bash", "compact", "compile_lean", "compile_velvet", "edit", "eval_lean", "eval_velvet", "lean_author", "lean_prover", "read", "velvet_author", "verify_lean_defs", "verify_lean_theorem", "verify_velvet", "write"}
+    expected = {"bash", "compact", "compile_lean", "compile_velvet", "edit", "eval_lean", "eval_python", "eval_velvet", "lean_author", "lean_prover", "read", "run_python", "velvet_author", "verify_lean_defs", "verify_lean_theorem", "verify_velvet", "write"}
     assert tool_names == expected
     assert set(Model.discover_models()) == {"antigravity", "claude", "codex", "goedel8b", "openai", "pi", "qwen27b", "qwen9b"}
 

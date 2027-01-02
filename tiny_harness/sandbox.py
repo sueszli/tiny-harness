@@ -157,6 +157,16 @@ class Sandbox:
             Sandbox._lean_cache[key] = staged
         return staged
 
+    @staticmethod
+    def _find_uv() -> Path | None:
+        candidates = [Path(found) for found in (shutil.which("uv"),) if found] + [Path.home() / ".local/bin/uv"]
+        for candidate in candidates:
+            with suppress(OSError):
+                resolved = candidate.resolve(strict=True)
+                if resolved.is_file() and os.access(resolved, os.X_OK):
+                    return resolved
+        return None
+
     def _bwrap(self, status: IO[str], rules: IO[bytes]) -> list[str]:
         Sandbox._seccomp(rules)
         limits = []
@@ -169,6 +179,10 @@ class Sandbox:
         toolchain = self._lean_toolchain()
         if toolchain is not None:
             opts.extend(["--ro-bind-try", str(toolchain), "/opt/lean"])
+        if self._uv:
+            uv_bin = Sandbox._find_uv()
+            assert uv_bin is not None, "uv executable unavailable"
+            opts.extend(["--ro-bind", str(uv_bin), "/opt/uv/bin/uv"])
         for path in self.readonly:
             opts.extend(["--ro-bind", str(path), str(path)])
         workspace = str(self.cwd)
@@ -194,7 +208,7 @@ class Sandbox:
     @staticmethod
     def _mount(path: Path) -> Path:
         path = path.resolve(strict=True)
-        assert str(path) not in ("/", "/tmp", "/opt") and not any(path.is_relative_to(p) for p in ("/dev", "/proc", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt/lean")), f"workspace overlays a system mount: {path}"
+        assert str(path) not in ("/", "/tmp", "/opt") and not any(path.is_relative_to(p) for p in ("/dev", "/proc", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt/lean", "/opt/uv")), f"workspace overlays a system mount: {path}"
         return path
 
     def _execute(self, argv: list[str], timeout: float, keep: int = 1 << 17, *, stdin: bytes | None = None, stdout_only: bool = False) -> tuple[int | None, bytes]:
@@ -223,7 +237,8 @@ class Sandbox:
 
     def _launch(self, argv: list[str], timeout: float, keep: int = 1 << 17, *, stdin: bytes | None = None, stdout_only: bool = False) -> tuple[int | None, bytes]:
         pipe = subprocess.PIPE if stdin is not None else subprocess.DEVNULL
-        env = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "USER": "agent", "LOGNAME": "agent", "CUDA_VISIBLE_DEVICES": "", "PATH": "/usr/bin:/opt/lean/bin"}
+        path_env = "/usr/bin:/opt/lean/bin:/opt/uv/bin" if self._uv else "/usr/bin:/opt/lean/bin"
+        env = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "USER": "agent", "LOGNAME": "agent", "CUDA_VISIBLE_DEVICES": "", "PATH": path_env}
         with TemporaryFile() as out, TemporaryFile() if stdout_only else nullcontext(out) as err, TemporaryFile(mode="w+") as status, TemporaryFile() as rules, subprocess.Popen(self._bwrap(status, rules) + argv, stdin=pipe, stdout=out, stderr=err, pass_fds=(status.fileno(), rules.fileno()), start_new_session=True, env=env) as proc:
             timed_out = False
             try:
@@ -341,10 +356,12 @@ class Sandbox:
         owned.cleanup()
         self._freed = True
 
-    def __init__(self, cwd: str | Path | dict[str, str] | None = None, *, temporary: bool = False, prefix: str | None = None, readonly: tuple[Path, ...] = (), timeout: float = math.inf, lean_toolchain: str | Path | None = None, lean_stager: tuple[str, ...] | None = None) -> None:
+    def __init__(self, cwd: str | Path | dict[str, str] | None = None, *, temporary: bool = False, prefix: str | None = None, readonly: tuple[Path, ...] = (), timeout: float = math.inf, lean_toolchain: str | Path | None = None, lean_stager: tuple[str, ...] | None = None, uv: bool = False) -> None:
+        assert type(uv) is bool, "uv must be a bool"
         self.deadline = time.monotonic() + timeout
         self.fatal_error: str | None = None
         self._freed = False
+        self._uv = uv
         resources = Sandbox.resource_root()
         self._lean_toolchain_file = (resources / "lean-toolchain" if lean_toolchain is None else Path(lean_toolchain)).resolve()
         self._lean_stager = ("bash", str(resources / "scripts/setup-env.sh"), "--stage-lean") if lean_stager is None else tuple(lean_stager)
