@@ -215,7 +215,7 @@ def test_discover_isolates_external_tools(tmp_path: Path, core_tools: tuple[type
     assert dispatch([(_ExternalTool.name, {"value": "x"}), (ExternalAgent.name, {"value": "y"})], sandbox, (*discovered, _ExternalTool, ExternalAgent), object()) == ["tool:x", '["agent:y", []]']
     packages = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["setuptools"]["packages"]
     included = packages["find"]["include"] if isinstance(packages, dict) else packages
-    assert included and all(pkg == "tiny_harness" or pkg.startswith("tiny_harness.") for pkg in included)
+    assert included and all(pkg in {"tiny_harness", "tiny_harness-stubs"} or pkg.startswith("tiny_harness.") for pkg in included)
 
 
 def test_write_read_edit(tmp_path: Path) -> None:

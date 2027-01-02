@@ -28,22 +28,11 @@ private_dir() (
     chmod 700 "$1"
 )
 
-use_gpu_paddle() {
-    [[ $(uname -sm) == "Linux x86_64" ]] || return 1
-    if [[ -n ${TINY_HARNESS_OCR_GPU:-} ]]; then
-        [[ $TINY_HARNESS_OCR_GPU == 1 ]]
-        return
-    fi
-    [[ -n ${SLURM_JOB_GPUS:-} || -n ${SLURM_STEP_GPUS:-} || (-n ${CUDA_VISIBLE_DEVICES:-} && ${CUDA_VISIBLE_DEVICES} != NoDevFiles && ${CUDA_VISIBLE_DEVICES} != -1) ]]
-}
-
 export_env() {
     export ROOT=${ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/tiny-harness}
     export CACHE=${CACHE:-$ROOT/cache} HF_HOME=${HF_HOME:-$ROOT/hf} OMP_NUM_THREADS=${OMP_NUM_THREADS:-${SLURM_CPUS_PER_TASK:-1}}
     export UV_CACHE_DIR=${UV_CACHE_DIR:-$CACHE/uv} UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-$CACHE/python} TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$CACHE/triton} TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$CACHE/inductor} VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$CACHE/vllm} PADDLE_PDX_CACHE_HOME=${PADDLE_PDX_CACHE_HOME:-$CACHE/paddlex}
-    local venv_suffix=""
-    use_gpu_paddle && venv_suffix="-gpu"
-    VENV=$node_cache/venv-$(sha256sum "$repo/uv.lock" | cut -c1-16)$venv_suffix
+    VENV=$node_cache/venv-$(sha256sum "$repo/uv.lock" | cut -c1-16)
     export UV_PROJECT_ENVIRONMENT=$VENV/venv PYTHONPYCACHEPREFIX=$VENV/pyc UV_LINK_MODE=copy UV_NO_SYNC=1 PYTHONPATH=$repo${PYTHONPATH:+:$PYTHONPATH}
 }
 
@@ -54,24 +43,9 @@ job_tmpdir() {
     export TMPDIR XDG_CACHE_HOME=$TMPDIR/xdg NUMBA_CACHE_DIR=$TMPDIR/numba
 }
 
-install_gpu_paddle() {
-    "$VENV/venv/bin/python" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('paddle') else 1)" || return 0
-    local wheel="paddlepaddle-gpu @ https://paddle-whl.cdn.bcebos.com/stable/cu126/paddlepaddle-gpu/paddlepaddle_gpu-3.2.1-cp312-cp312-linux_x86_64.whl"
-    uv pip uninstall --python "$VENV/venv/bin/python" -q paddlepaddle
-    if uv export --locked --only-group ocr-gpu --no-emit-project --project "$repo" >"$TMPDIR/ocr-gpu.txt" 2>/dev/null; then
-        uv pip install --python "$VENV/venv/bin/python" -q --no-deps -r "$TMPDIR/ocr-gpu.txt"
-    else
-        uv pip freeze --python "$VENV/venv/bin/python" >"$TMPDIR/constraints.txt"
-        uv pip install --python "$VENV/venv/bin/python" -q -c "$TMPDIR/constraints.txt" "$wheel"
-    fi
-}
-
 build_archive() {
     echo "Building the venv. If the job times out, run once from the project root: srun --immediate=180 ${SLURM_CPU_PARTITION:+-p $SLURM_CPU_PARTITION }-c 8 --mem=20G -t 0-00:30 scripts/setup-env.sh true" >&2
     uv sync --frozen -q --no-install-project --project "$repo"
-    if use_gpu_paddle; then
-        install_gpu_paddle
-    fi
     "$VENV/venv/bin/python" -m compileall -q -j 0 "$VENV/venv/lib" >/dev/null 2>&1 || true
     part=$(mktemp "$1.XXXXXXXX")
     tar -C "$VENV" -cf - venv pyc | zstd -q -1 -T0 >"$part"

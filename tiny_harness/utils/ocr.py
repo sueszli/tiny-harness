@@ -388,11 +388,9 @@ class PdfOcr:
 
     @staticmethod
     def _resolve_device() -> str:
-        paddle: Any = importlib.import_module("paddle")
-        if not paddle.device.is_compiled_with_cuda():
-            return "cpu"
+        torch: Any = importlib.import_module("torch")
         try:
-            return "gpu:0" if int(paddle.device.cuda.device_count()) > 0 else "cpu"
+            return "gpu:0" if bool(torch.cuda.is_available()) else "cpu"
         except Exception:
             return "cpu"
 
@@ -404,7 +402,7 @@ class PdfOcr:
         with closing(pypdfium2.PdfDocument(str(pdf_path))) as doc:
             total_pages = len(doc)
             PdfOcr._check(total_pages > 0, f"PDF has no pages: {pdf_path}")
-            pipeline = paddleocr.PaddleOCRVL(pipeline_version="v1.8", device=resolved_device, layout_detection_model_dir=os.getenv("PADDLEOCR_LAYOUT_MODEL_DIR") or None, vl_rec_model_dir=os.getenv("PADDLEOCR_VL_MODEL_DIR") or None, use_queues=False)
+            pipeline = paddleocr.PaddleOCRVL(pipeline_version="v1.8", layout_detection_model_name="PP-DocLayoutV3", engine="transformers", device=resolved_device, layout_detection_model_dir=os.getenv("PADDLEOCR_LAYOUT_MODEL_DIR") or None, vl_rec_model_dir=os.getenv("PADDLEOCR_VL_MODEL_DIR") or None, use_queues=False)
             pages: dict[int, PdfOcr._PageData] = {}
             for seq_index, result in enumerate(pipeline.predict_iter(str(pdf_path))):
                 page_index, size, blocks = PdfOcr._extract_page(result, seq_index, total_pages)

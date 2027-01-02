@@ -321,7 +321,7 @@ def test_external_project_root_rejects_invalid_paths(tmp_path: Path, bad_root: s
         assert res.returncode == 1 and "TINY_HARNESS_PROJECT_ROOT" in res.stderr and res.stdout == ""
 
 
-def test_setup_env_auto_selects_gpu_paddle_venv(tmp_path: Path) -> None:
+def test_setup_env_uses_single_venv_for_cpu_and_gpu(tmp_path: Path) -> None:
     repo = Path(__file__).resolve().parents[1]
     script = repo / "scripts/setup-env.sh"
     node_cache = tmp_path / "node-cache"
@@ -331,12 +331,11 @@ def test_setup_env_auto_selects_gpu_paddle_venv(tmp_path: Path) -> None:
     _make_fake_lean(elan / "toolchains" / key)
     (elan / "ready").touch()
     lock_hash = hashlib.sha256((repo / "uv.lock").read_bytes()).hexdigest()[:16]
-    for suffix in ("", "-gpu"):
-        venv_dir = node_cache / f"venv-{lock_hash}{suffix}"
-        venv_dir.mkdir(parents=True)
-        (venv_dir / "ready").touch()
-    base = {k: v for k, v in os.environ.items() if k not in {"SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "CUDA_VISIBLE_DEVICES", "TINY_HARNESS_OCR_GPU", "TINY_HARNESS_PROJECT_ROOT"}}
+    venv_dir = node_cache / f"venv-{lock_hash}"
+    venv_dir.mkdir(parents=True)
+    (venv_dir / "ready").touch()
+    base = {k: v for k, v in os.environ.items() if k not in {"SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "CUDA_VISIBLE_DEVICES", "TINY_HARNESS_PROJECT_ROOT"}}
     common = base | {"SLURM_JOB_ID": "", "LOCAL": "1", "TINY_HARNESS_CACHE_DIR": str(node_cache), "ROOT": str(tmp_path / "root")}
     cpu_out = subprocess.run([script, "sh", "-c", 'printf "%s\\n" "$UV_PROJECT_ENVIRONMENT"'], env=common, capture_output=True, text=True, check=True).stdout.strip()
     gpu_out = subprocess.run([script, "sh", "-c", 'printf "%s\\n" "$UV_PROJECT_ENVIRONMENT"'], env=common | {"SLURM_JOB_GPUS": "0"}, capture_output=True, text=True, check=True).stdout.strip()
-    assert cpu_out == str(node_cache / f"venv-{lock_hash}" / "venv") and gpu_out == str(node_cache / f"venv-{lock_hash}-gpu" / "venv")
+    assert cpu_out == gpu_out == str(venv_dir / "venv")
