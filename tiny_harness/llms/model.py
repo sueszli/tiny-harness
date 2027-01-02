@@ -433,6 +433,10 @@ class HarnessWrapper(Model, abstract=True):
             staged.append((label, path))
         return staged
 
+    @staticmethod
+    def _native_images(_stack: ExitStack, _cwd: Path, _env: dict[str, str], _request: tuple[str, str | None, tuple[tuple[str, bytes], ...], float], _cleanup: Callable[[Popen[bytes]], None], /) -> tuple[Reply, str | None] | None:
+        return None
+
     def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
         assert not images, f"{self.binary} does not support images"
         return command, instructions
@@ -441,6 +445,8 @@ class HarnessWrapper(Model, abstract=True):
         assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
         with ExitStack() as stack:
             cwd, tmpdir, env = self._isolated(stack)
+            if images and (native := self._native_images(stack, cwd, env, (instructions, schema, images, time.monotonic() + self.timeout), HarnessWrapper._kill_group)) is not None:
+                return native
             command, stdin = self._command(str(cwd), instructions, schema)
             command, final_instructions = self._attach_images(command, instructions, HarnessWrapper._stage_images(tmpdir, images))
             if stdin is None:
