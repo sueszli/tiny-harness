@@ -215,7 +215,7 @@ def test_setup_env_local_and_cache_overrides(tmp_path: Path) -> None:
     script = repo / "scripts/setup-env.sh"
     (tmp_path / "srun").write_text("#!/bin/sh\nexit 0\n")
     (tmp_path / "srun").chmod(0o755)
-    base = {k: v for k, v in os.environ.items() if k != "TINY_HARNESS_PROJECT_ROOT"}
+    base = {k: v for k, v in os.environ.items() if k not in {"TINY_HARNESS_PROJECT_ROOT", "PADDLE_PDX_CACHE_HOME"}}
     blocked = subprocess.run([script, "true"], env={**base, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SLURM_JOB_ID": "", "LOCAL": ""}, capture_output=True, text=True)
     assert blocked.returncode == 1 and "Slurm allocation" in blocked.stderr
     node_cache = tmp_path / "node-cache"
@@ -228,8 +228,10 @@ def test_setup_env_local_and_cache_overrides(tmp_path: Path) -> None:
     venv_dir.mkdir(parents=True)
     (venv_dir / "ready").touch()
     env = {**base, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SLURM_JOB_ID": "", "LOCAL": "1", "TINY_HARNESS_CACHE_DIR": str(node_cache), "ROOT": str(tmp_path / "root"), "CACHE": str(tmp_path / "custom-cache"), "HF_HOME": str(tmp_path / "custom-hf"), "UV_CACHE_DIR": str(tmp_path / "custom-uv")}
-    ok = subprocess.run([script, "sh", "-c", 'printf "%s|%s|%s|%s\\n" "$ROOT" "$CACHE" "$HF_HOME" "$UV_CACHE_DIR"'], env=env, capture_output=True, text=True, check=True)
-    assert ok.stdout.strip() == f"{tmp_path / 'root'}|{tmp_path / 'custom-cache'}|{tmp_path / 'custom-hf'}|{tmp_path / 'custom-uv'}"
+    ok = subprocess.run([script, "sh", "-c", 'printf "%s|%s|%s|%s|%s\\n" "$ROOT" "$CACHE" "$HF_HOME" "$UV_CACHE_DIR" "$PADDLE_PDX_CACHE_HOME"'], env=env, capture_output=True, text=True, check=True)
+    assert ok.stdout.strip() == f"{tmp_path / 'root'}|{tmp_path / 'custom-cache'}|{tmp_path / 'custom-hf'}|{tmp_path / 'custom-uv'}|{tmp_path / 'custom-cache' / 'paddlex'}"
+    override = subprocess.run([script, "sh", "-c", 'printf "%s\\n" "$PADDLE_PDX_CACHE_HOME"'], env=env | {"PADDLE_PDX_CACHE_HOME": str(tmp_path / "custom-pdx")}, capture_output=True, text=True, check=True)
+    assert override.stdout.strip() == str(tmp_path / "custom-pdx")
 
 
 def test_setup_env_stage_lean_uses_package_toolchain(tmp_path: Path) -> None:
@@ -317,3 +319,24 @@ def test_external_project_root_rejects_invalid_paths(tmp_path: Path, bad_root: s
     for script, args in cases:
         res = subprocess.run([script, *args], env=env, capture_output=True, text=True)
         assert res.returncode == 1 and "TINY_HARNESS_PROJECT_ROOT" in res.stderr and res.stdout == ""
+
+
+def test_setup_env_auto_selects_gpu_paddle_venv(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    script = repo / "scripts/setup-env.sh"
+    node_cache = tmp_path / "node-cache"
+    pin = (repo / "lean-toolchain").read_text().strip()
+    key = pin.replace("/", "--").replace(":", "---")
+    elan = node_cache / f"elan-{key}-velvet-ce0dc5c4082d"
+    _make_fake_lean(elan / "toolchains" / key)
+    (elan / "ready").touch()
+    lock_hash = hashlib.sha256((repo / "uv.lock").read_bytes()).hexdigest()[:16]
+    for suffix in ("", "-gpu"):
+        venv_dir = node_cache / f"venv-{lock_hash}{suffix}"
+        venv_dir.mkdir(parents=True)
+        (venv_dir / "ready").touch()
+    base = {k: v for k, v in os.environ.items() if k not in {"SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "CUDA_VISIBLE_DEVICES", "TINY_HARNESS_OCR_GPU", "TINY_HARNESS_PROJECT_ROOT"}}
+    common = base | {"SLURM_JOB_ID": "", "LOCAL": "1", "TINY_HARNESS_CACHE_DIR": str(node_cache), "ROOT": str(tmp_path / "root")}
+    cpu_out = subprocess.run([script, "sh", "-c", 'printf "%s\\n" "$UV_PROJECT_ENVIRONMENT"'], env=common, capture_output=True, text=True, check=True).stdout.strip()
+    gpu_out = subprocess.run([script, "sh", "-c", 'printf "%s\\n" "$UV_PROJECT_ENVIRONMENT"'], env=common | {"SLURM_JOB_GPUS": "0"}, capture_output=True, text=True, check=True).stdout.strip()
+    assert cpu_out == str(node_cache / f"venv-{lock_hash}" / "venv") and gpu_out == str(node_cache / f"venv-{lock_hash}-gpu" / "venv")

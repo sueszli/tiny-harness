@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,10 +18,13 @@ from PIL import Image, ImageDraw
 from tests import e2e_ocr
 from tests.cli_guard import register_stub
 from tests.test_harness import fake_cli, mock_openai, openai_payload
+from tiny_harness import PdfOcr as TopPdfOcr
 from tiny_harness.llms.antigravity import Antigravity
 from tiny_harness.llms.claude import Claude
 from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import Model, Reply
+from tiny_harness.main import main as harness_main
+from tiny_harness.ocr import PdfOcr as DirectPdfOcr
 from tiny_harness.tools.tool import discover_tools
 from tiny_harness.utils import ocr
 from tiny_harness.utils.ocr import PdfOcr
@@ -89,10 +93,19 @@ def _selected_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paddle: An
 
 
 def test_lazy_import_and_tool_discovery() -> None:
+    assert TopPdfOcr is PdfOcr and DirectPdfOcr is PdfOcr and not hasattr(ocr, "main")
     for name in ("paddle", "paddleocr", "pypdfium2"):
         assert name not in sys.modules
     discovered = discover_tools()
     assert all(tool.__module__ != "tiny_harness.utils.ocr" for tool in discovered)
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "scripts" not in pyproject["project"]
+    deps = pyproject["project"]["dependencies"]
+    assert any(dep.startswith("paddleocr[doc-parser]==3.8.0") for dep in deps)
+    assert any(dep.startswith("pypdfium2") for dep in deps)
+    assert "paddlepaddle==3.2.1" in deps
+    gpu_group = pyproject["dependency-groups"]["ocr-gpu"]
+    assert any(dep.startswith("paddlepaddle-gpu @ https://paddle-whl.cdn.bcebos.com/stable/cu126/") for dep in gpu_group)
 
 
 def test_auto_device_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,23 +198,20 @@ def test_invalid_bbox_empty_content_and_missing_dep(tmp_path: Path, monkeypatch:
         PdfOcr(pdf)
 
 
-def test_cli_and_overwrite_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_api_output_overwrite_guard_and_removed_ocr_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf = tmp_path / "cli.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
     out = tmp_path / "custom.md"
     fake_pdfium, _ = _fake_pypdfium2([Image.new("RGB", (40, 40))])
     fake_ocr, _ = _fake_paddleocr([{"page_index": 0, "width": 40, "height": 40, "parsing_res_list": [{"block_label": "text", "block_bbox": [0, 0, 20, 20], "block_content": "hello"}]}])
     _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
-    ocr.main([str(pdf), "-o", str(out)], standalone_mode=False)
-    assert capsys.readouterr().out.strip() == str(out) and "hello" in out.read_text(encoding="utf-8")
+    assert PdfOcr(pdf, out) == out and "hello" in out.read_text(encoding="utf-8")
     with pytest.raises(AssertionError, match="refusing to overwrite source PDF"):
-        ocr.main([str(pdf), "-o", str(pdf)], standalone_mode=False)
+        PdfOcr(pdf, pdf)
     assert pdf.read_bytes() == b"%PDF-1.4\n"
-    with pytest.raises(click.MissingParameter, match="pdf"):
-        ocr.main([], standalone_mode=False)
-    for flag in ("--device", "-d", "--bogus"):
+    for flag in ("--ocr", "-o", "--output", "--text-only", "--remove-images", "--device", "-d", "--bogus"):
         with pytest.raises(click.NoSuchOption, match=flag):
-            ocr.main([str(pdf), flag], standalone_mode=False)
+            harness_main([flag, str(pdf)], standalone_mode=False)
 
 
 def test_e2e_smoke_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,10 +259,11 @@ def test_e2e_smoke_device_spy(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_source_overwrite_blocked_under_optimize(tmp_path: Path) -> None:
     pdf = tmp_path / "protected.pdf"
     pdf.write_bytes(b"%PDF-1.4\noriginal")
-    cli_proc = subprocess.run([sys.executable, "-O", "-m", "tiny_harness.utils.ocr", str(pdf), "-o", str(pdf)], capture_output=True, text=True, check=False)
-    assert cli_proc.returncode != 0 and "refusing to overwrite source PDF" in cli_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
-    api_proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness.utils.ocr import PdfOcr; PdfOcr({str(pdf)!r}, {str(pdf)!r})"], capture_output=True, text=True, check=False)
-    assert api_proc.returncode != 0 and "refusing to overwrite source PDF" in api_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
+    cli_proc = subprocess.run([sys.executable, "-O", "-m", "tiny_harness.main", "--ocr", str(pdf), "-o", str(pdf)], capture_output=True, text=True, check=False)
+    assert cli_proc.returncode != 0 and "No such option" in cli_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
+    for extra in ("", ", remove_images=True"):
+        api_proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness import PdfOcr; PdfOcr({str(pdf)!r}, {str(pdf)!r}{extra})"], capture_output=True, text=True, check=False)
+        assert api_proc.returncode != 0 and "refusing to overwrite source PDF" in api_proc.stderr and pdf.read_bytes() == b"%PDF-1.4\noriginal"
 
 
 class _FakeReviewer(Model, abstract=True):
@@ -379,14 +390,17 @@ def _ver(status: str, edits: tuple[tuple[str, str, str], ...] = (), notes: str =
 
 
 def test_standalone_cli_and_default_path_without_jsonyx(tmp_path: Path) -> None:
-    block = "import runpy, sys\nclass _Block:\n    def find_spec(self, name, *_):\n        if name == 'jsonyx' or name.startswith('tiny_harness.llms'):\n            return None\n        return None\nsys.meta_path = [type('B', (), {'find_spec': staticmethod(lambda n, *_: (_ for _ in ()).throw(ModuleNotFoundError(n)) if n == 'jsonyx' or n.startswith('tiny_harness.llms') else None)})(), *sys.meta_path]\nsys.argv = ['tiny_harness.utils.ocr', '--help']\nrunpy.run_module('tiny_harness.utils.ocr', run_name='__main__')\n"
-    proc = subprocess.run([sys.executable, "-c", block], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0 and "--output" in proc.stdout
     pdf = tmp_path / "plain.pdf"
     _make_real_pdf(pdf)
-    check_default = "import sys\nsys.meta_path.insert(0, type('B', (), {'find_spec': staticmethod(lambda n, *_: (_ for _ in ()).throw(ModuleNotFoundError(n)) if n == 'jsonyx' or n.startswith('tiny_harness.llms') else None)})())\nfrom tiny_harness.utils.ocr import PdfOcr\nassert 'tiny_harness.llms.model' not in sys.modules and PdfOcr is not None\n"
-    proc2 = subprocess.run([sys.executable, "-c", check_default], capture_output=True, text=True, check=False)
-    assert proc2.returncode == 0, proc2.stderr
+    check_default = "import sys\nsys.meta_path.insert(0, type('B', (), {'find_spec': staticmethod(lambda n, *_: (_ for _ in ()).throw(ModuleNotFoundError(n)) if n == 'jsonyx' or n.startswith('tiny_harness.llms') else None)})())\nfrom tiny_harness import PdfOcr as A\nfrom tiny_harness.ocr import PdfOcr as B\nfrom tiny_harness.utils.ocr import PdfOcr as C\nassert A is B is C and 'tiny_harness.llms.model' not in sys.modules\n"
+    proc = subprocess.run([sys.executable, "-c", check_default], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_non_ocr_imports_work_with_ocr_modules_blocked() -> None:
+    script = "import sys\nblocked = ('tiny_harness.utils.ocr', 'tiny_harness.ocr', 'paddle', 'paddleocr', 'pypdfium2')\nfor name in blocked:\n    sys.modules[name] = None\nimport tiny_harness\nimport tiny_harness.llms.openai as openai_mod\nimport tiny_harness.main as main_mod\nassert not hasattr(tiny_harness, 'nonexistent')\nassert openai_mod.Openai is not None and main_mod.ExecutionLoop is not None and main_mod.main is not None\nassert all(sys.modules[name] is None for name in blocked)\n"
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_targeted_review_unchanged_and_validation_errors_before_ocr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -398,7 +412,7 @@ def test_targeted_review_unchanged_and_validation_errors_before_ocr(tmp_path: Pa
     out = tmp_path / "out.md"
     out.write_text("KEEP EXISTING\n", encoding="utf-8")
     valid_model = _FakeReviewer([])
-    bad_cases: list[tuple[Any, Any, str]] = [(valid_model, None, "provided together"), (None, "Theorem 2", "provided together"), (valid_model, "   ", "non-empty string"), (object(), "Theorem 2", "Model instance"), (_FakeReviewer([], supports_images=False), "Theorem 2", "does not support images"), (_FakeReviewer([], closed=True), "Theorem 2", "closed")]
+    bad_cases: list[tuple[Any, Any, str]] = [(None, "Theorem 2", "review_prompt requires a reviewer"), (valid_model, "   ", "non-empty string"), (object(), "Theorem 2", "Model instance"), (object(), None, "Model instance"), (_FakeReviewer([], supports_images=False), "Theorem 2", "does not support images"), (_FakeReviewer([], supports_images=False), None, "does not support images"), (_FakeReviewer([], closed=True), "Theorem 2", "closed"), (_FakeReviewer([], closed=True), None, "closed")]
     for rev, prompt, match in bad_cases:
         with pytest.raises(AssertionError, match=match):
             PdfOcr(pdf, out, reviewer=rev, review_prompt=prompt)
@@ -461,8 +475,99 @@ def test_optional_review_safeguards_enforced_under_optimize(tmp_path: Path) -> N
     _make_real_pdf(pdf)
     out = tmp_path / "existing.md"
     out.write_text("KEEP EXISTING\n", encoding="utf-8")
-    proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness.utils.ocr import PdfOcr; PdfOcr({str(pdf)!r}, {str(out)!r}, review_prompt='Theorem 2')"], capture_output=True, text=True, check=False)
-    assert proc.returncode != 0 and "provided together" in proc.stderr and out.read_text(encoding="utf-8") == "KEEP EXISTING\n"
+    proc = subprocess.run([sys.executable, "-O", "-c", f"from tiny_harness import PdfOcr; PdfOcr({str(pdf)!r}, {str(out)!r}, review_prompt='Theorem 2')"], capture_output=True, text=True, check=False)
+    assert proc.returncode != 0 and "review_prompt requires a reviewer" in proc.stderr and out.read_text(encoding="utf-8") == "KEEP EXISTING\n"
     script = f"import json, sys\nfrom types import SimpleNamespace\nfrom PIL import Image\nfrom tiny_harness.llms.model import Model, Reply\nfrom tiny_harness.utils.ocr import PdfOcr\nimg = Image.new('RGB', (40, 40), (255, 255, 255))\npage = SimpleNamespace(get_width=lambda: 40.0, render=lambda *, scale: SimpleNamespace(to_pil=lambda: img, close=lambda: None), close=lambda: None)\ndoc = type('Doc', (), {{'__len__': lambda self: 1, '__getitem__': lambda self, i: page, 'close': lambda self: None}})()\nsys.modules['paddle'] = SimpleNamespace(device=SimpleNamespace(is_compiled_with_cuda=lambda: False))\nsys.modules['pypdfium2'] = SimpleNamespace(PdfDocument=lambda _p: doc)\nsys.modules['paddleocr'] = SimpleNamespace(PaddleOCRVL=lambda **kw: SimpleNamespace(predict_iter=lambda _p: iter([SimpleNamespace(json={{'res': {{'page_index': 0, 'width': 40, 'height': 40, 'parsing_res_list': [{{'block_label': 'text', 'block_bbox': [0, 0, 20, 20], 'block_content': 'Theorem 2'}}]}}}})])))\nclass R(Model, abstract=True):\n    supports_images = True\n    max_prompt_tokens = 10000\n    def _request(self, *_):\n        return Reply(content=json.dumps({{'status': 'missing', 'target_block_ids': [], 'context_block_ids': [], 'reason': 'none'}})), None\nPdfOcr({str(pdf)!r}, {str(out)!r}, reviewer=object.__new__(R), review_prompt='Theorem 2')\n"
     proc2 = subprocess.run([sys.executable, "-O", "-c", script], capture_output=True, text=True, check=False)
     assert proc2.returncode != 0 and "missing" in proc2.stderr and out.read_text(encoding="utf-8") == "KEEP EXISTING\n"
+
+
+def test_remove_images_drops_image_payloads_and_keeps_all_other_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "plain.pdf"
+    pages = _make_real_pdf(pdf)
+    table_html = '<table><thead><tr><th colspan="2">Summary</th></tr><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td rowspan="2">$a &lt; b$</td><td>1 | 2<br/>line2</td></tr><tr><td>$x &le; y$</td></tr></tbody></table>'
+    results = [{"page_index": 0, "width": 120, "height": 120, "parsing_res_list": [{"block_label": "doc_title", "block_bbox": [0, 0, 100, 20], "block_content": "Paper"}, {"block_label": "text", "block_bbox": [0, 20, 100, 40], "block_content": "Inline $x < y$ ![img](data:image/png;base64,AAAA)"}, {"block_label": "display_formula", "block_bbox": [0, 40, 100, 60], "block_content": "E = mc^2"}, {"block_label": "image", "block_bbox": [10, 10, 60, 60], "block_content": ""}]}, {"page_index": 1, "width": 120, "height": 120, "parsing_res_list": [{"block_label": "table", "block_bbox": [0, 0, 100, 60], "block_content": table_html}, {"block_label": "chart", "block_bbox": [20, 20, 80, 80], "block_content": "Chart caption"}]}, {"page_index": 2, "width": 120, "height": 120, "parsing_res_list": [{"block_label": "table", "block_bbox": [0, 0, 100, 40], "block_content": "<table>Malformed fallback 42</table>"}]}]
+    fake_pdfium, scales = _fake_pypdfium2(pages, page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(results)
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    out = TopPdfOcr(pdf, tmp_path / "plain.md", remove_images=True)
+    text = out.read_text(encoding="utf-8")
+    assert scales == [] and "data:image/" not in text and "![" not in text
+    for token in ("<!-- page 1 -->", "# Paper", "Inline $x < y$", "$$\nE = mc^2\n$$", "<!-- page 2 -->", table_html, "Chart caption", "<!-- page 3 -->", "Malformed fallback 42"):
+        assert token in text
+    bad_ocr: Any = PdfOcr
+    with pytest.raises(AssertionError, match="remove_images must be a bool"):
+        bad_ocr(pdf, tmp_path / "bad.md", remove_images="yes")
+    with pytest.raises(TypeError):
+        bad_ocr(pdf, tmp_path / "bad.md", text_only=True)
+    default_text = PdfOcr(pdf, tmp_path / "default.md").read_text(encoding="utf-8")
+    assert default_text == PdfOcr(pdf, tmp_path / "explicit.md", remove_images=False).read_text(encoding="utf-8") and scales
+    assert default_text.count("![image](data:image/png;base64,") == 1 and "![chart](data:image/png;base64," in default_text and table_html in default_text
+
+
+def test_full_document_review_batches_and_preserves_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "five.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    imgs = [Image.new("RGB", (60, 60), (20 * i, 40, 200)) for i in range(5)]
+    results = [{"page_index": i, "width": 60, "height": 60, "parsing_res_list": [{"block_label": "text", "block_bbox": [0, 0, 50, 20], "block_content": f"Page {i + 1} bound |k| < {i + 1}"}]} for i in range(5)]
+    fake_pdfium, _ = _fake_pypdfium2(imgs, page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(results)
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    rev = _FakeReviewer([_ver("ok", (("p1b1", "|k| < 1", "|k| ≤ 1"), ("p4b1", "|k| < 4", "|k| ≤ 4"))), _ver("ok", (("p5b1", "|k| < 5", "|k| ≤ 5"),))])
+    out = PdfOcr(pdf, tmp_path / "five.md", reviewer=rev)
+    text = out.read_text(encoding="utf-8")
+    assert len(rev.calls) == 2 and len(rev.calls[0][0][0]["images"]) == 4 and len(rev.calls[1][0][0]["images"]) == 1
+    order = ["<!-- page 1 -->", "|k| ≤ 1", "<!-- page 2 -->", "|k| < 2", "<!-- page 3 -->", "|k| < 3", "<!-- page 4 -->", "|k| ≤ 4", "<!-- page 5 -->", "|k| ≤ 5"]
+    positions = [text.index(tok) for tok in order]
+    assert positions == sorted(positions)
+
+
+def test_full_document_review_single_page_split_and_partial_failure_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "split.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    results = [{"page_index": 0, "width": 60, "height": 60, "parsing_res_list": [{"block_label": "text", "block_bbox": [0, 0, 50, 20], "block_content": "First " + ("a" * 160)}, {"block_label": "text", "block_bbox": [0, 20, 50, 40], "block_content": "Second " + ("b" * 160)}]}]
+    fake_pdfium, _ = _fake_pypdfium2([Image.new("RGB", (60, 60))], page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(results)
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    out = tmp_path / "split.md"
+    out.write_text("KEEP EXISTING\n", encoding="utf-8")
+    fail_rev = _FakeReviewer([_ver("ok", (("p1b1", "First", "Fixed"),)), _ver("uncertain", notes="blurry")], max_prompt_tokens=4750)
+    with pytest.raises(AssertionError, match="uncertain or illegible"):
+        PdfOcr(pdf, out, reviewer=fail_rev)
+    assert len(fail_rev.calls) == 2 and out.read_text(encoding="utf-8") == "KEEP EXISTING\n"
+    scope_rev = _FakeReviewer([_ver("ok", (("p1b2", "Second", "Bad"),))], max_prompt_tokens=4750)
+    with pytest.raises(AssertionError, match="outside target scope"):
+        PdfOcr(pdf, out, reviewer=scope_rev)
+    assert out.read_text(encoding="utf-8") == "KEEP EXISTING\n"
+    ok_rev = _FakeReviewer([_ver("ok", (("p1b1", "First", "Fixed1"),)), _ver("ok", (("p1b2", "Second", "Fixed2"),))], max_prompt_tokens=4750)
+    text = PdfOcr(pdf, out, reviewer=ok_rev).read_text(encoding="utf-8")
+    assert len(ok_rev.calls) == 2 and "Fixed1" in text and "Fixed2" in text
+    html_rev = _FakeReviewer([_ver("ok", (("p1b1", "First", "<img src=x>"),))], max_prompt_tokens=10000)
+    with pytest.raises(AssertionError, match="page markers"):
+        PdfOcr(pdf, out, reviewer=html_rev, remove_images=True)
+
+
+def test_full_document_review_with_openai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "oai_full.pdf"
+    pages = _make_real_pdf(pdf)
+    fake_pdfium, _ = _fake_pypdfium2(pages, page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(_three_page_ocr_results())
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    verify_reply = json.dumps({"status": "ok", "edits": [{"block_id": "p2b1", "old_text": "|k| < N", "new_text": "|k| ≤ N"}], "notes": "verified"})
+    oai, reqs = mock_openai(monkeypatch, [openai_payload(text=verify_reply)])
+    out = PdfOcr(pdf, tmp_path / "oai_full.md", reviewer=oai)
+    assert "|k| ≤ N" in out.read_text(encoding="utf-8") and len(reqs) == 1
+
+
+def test_codex_reviewer_with_remove_images_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "cli_rev.pdf"
+    pages = _make_real_pdf(pdf)
+    fake_pdfium, _ = _fake_pypdfium2(pages, page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(_three_page_ocr_results())
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    verify_reply = json.dumps({"status": "ok", "edits": [{"block_id": "p2b1", "old_text": "|k| < N", "new_text": "|k| ≤ N"}], "notes": "fixed"})
+    codex_stub, runs = fake_cli(tmp_path, monkeypatch, Codex, [verify_reply], model="gpt-6.2-sol", reasoning_effort="medium")
+    out = PdfOcr(pdf, tmp_path / "verified.md", reviewer=codex_stub, remove_images=True)
+    assert len(runs) == 1
+    text = out.read_text(encoding="utf-8")
+    assert "|k| ≤ N" in text and "data:image/" not in text

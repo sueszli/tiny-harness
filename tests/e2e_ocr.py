@@ -14,7 +14,7 @@ from unittest.mock import patch
 import click
 from PIL import Image, ImageDraw, ImageFont
 
-from tiny_harness.utils.ocr import main as ocr_main
+from tiny_harness import PdfOcr
 
 
 class OcrSmoke:
@@ -97,7 +97,7 @@ class OcrSmoke:
             md_path = out_dir / "synthetic.md"
             paddleocr: Any = importlib.import_module("paddleocr")
             with patch.object(paddleocr, "PaddleOCRVL", wraps=paddleocr.PaddleOCRVL) as pipeline:
-                ocr_main([str(pdf_path), "-o", str(md_path)], standalone_mode=False)
+                PdfOcr(pdf_path, md_path)
             pipeline.assert_called_once()
             assert list(src_dir.iterdir()) == [pdf_path], f"unexpected sidecar files in {src_dir}"
             pdf_path.unlink()

@@ -33,7 +33,7 @@ class Tool:
 
 
 def discover_tools() -> tuple[type[Tool], ...]:
-    modules = sorted(f"tiny_harness.{path.parent.name}.{path.stem}" for path in Path(__file__).parents[1].glob("*/*.py") if path.name != "__init__.py")
+    modules = sorted(f"tiny_harness.{path.parent.name}.{path.stem}" for path in Path(__file__).parents[1].glob("*/*.py") if path.name != "__init__.py" and path.parent.name != "utils")
     for module in modules:
         importlib.import_module(module)
     pending = Tool.__subclasses__()
