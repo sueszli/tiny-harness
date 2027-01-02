@@ -28,6 +28,7 @@ from tiny_harness.tools.compact import Compact
 from tiny_harness.tools.edit import Edit
 from tiny_harness.tools.read import Read
 from tiny_harness.tools.run_lean import CompileLean, EvalLean, VerifyLeanDefs, VerifyLeanTheorem
+from tiny_harness.tools.run_python import EvalPython, RunPython
 from tiny_harness.tools.run_velvet import CompileVelvet, EvalVelvet, VerifyVelvet
 from tiny_harness.tools.tool import Tool, discover_tools
 from tiny_harness.tools.write import Write
@@ -74,7 +75,7 @@ def call(tool_call: tuple[str, dict[str, object]], cwd: Path) -> str:
 
 @pytest.fixture
 def core_tools() -> tuple[type[Tool], ...]:
-    return (Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalVelvet, LeanAuthor, LeanProver, Read, VelvetAuthor, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write)
+    return (Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalPython, EvalVelvet, LeanAuthor, LeanProver, Read, RunPython, VelvetAuthor, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write)
 
 
 def test_agent_and_tool_namespaces() -> None:
@@ -84,7 +85,7 @@ def test_agent_and_tool_namespaces() -> None:
             body = ast.parse(path.read_text()).body
             classes = {node.name for node in body if isinstance(node, ast.ClassDef)}
             for node in body:
-                if path.parent == root / "tiny_harness" / "agents" or path.name in {"run_lean.py", "run_velvet.py"}:
+                if path.parent == root / "tiny_harness" / "agents" or path.name in {"run_lean.py", "run_python.py", "run_velvet.py"}:
                     is_class_alias = path.parent == root / "tiny_harness" / "agents" and isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Name) and node.value.id in classes
                     assert is_class_alias or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign)), (path, node.lineno)
                 if not isinstance(node, ast.ClassDef):
@@ -101,7 +102,7 @@ def test_language_tools_reject_python_only_arguments(tool: type[Tool], args: dic
         tool.validator.validate_python({**args, hidden: None})
 
 
-@pytest.mark.parametrize("module, expected", [("run_lean", {CompileLean, EvalLean, VerifyLeanDefs, VerifyLeanTheorem}), ("run_velvet", {CompileVelvet, VerifyVelvet, EvalVelvet})])
+@pytest.mark.parametrize("module, expected", [("run_lean", {CompileLean, EvalLean, VerifyLeanDefs, VerifyLeanTheorem}), ("run_python", {RunPython, EvalPython}), ("run_velvet", {CompileVelvet, VerifyVelvet, EvalVelvet})])
 def test_language_modules_only_define_their_tools(module: str, expected: set[type[Tool]]) -> None:
     path = Path(__file__).parents[1] / "tiny_harness" / "tools" / f"{module}.py"
     classes = [node.name for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.ClassDef)]
@@ -121,7 +122,7 @@ def test_python_entry_point(entry: type[Tool]) -> None:
     assert inspect.signature(entry) == constructor.replace(parameters=list(constructor.parameters.values())[1:])
     if issubclass(entry, Agent):
         assert all(not issubclass(tool, Agent) for tool in entry.tools)
-        assert set(entry.tools) <= {Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalVelvet, Read, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write}
+        assert set(entry.tools) <= {Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalPython, EvalVelvet, Read, RunPython, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write}
 
 
 @pytest.mark.parametrize("argument", ["cls", "model", "sandbox", "cached_example"])
@@ -487,7 +488,7 @@ def eval_velvet_suite(source: str, *, tests: str) -> str:
     return "pass" if status == "ok" else status
 
 
-@pytest.mark.parametrize("tool,fields", [(CompileLean, {"source"}), (EvalLean, {"source", "expression"}), (VerifyLeanDefs, {"source"}), (VerifyLeanTheorem, {"source", "goal", "name"}), (CompileVelvet, {"source"}), (VerifyVelvet, {"source", "method"}), (EvalVelvet, {"source", "method", "args"})])
+@pytest.mark.parametrize("tool,fields", [(CompileLean, {"source"}), (EvalLean, {"source", "expression"}), (VerifyLeanDefs, {"source"}), (VerifyLeanTheorem, {"source", "goal", "name"}), (RunPython, {"source"}), (EvalPython, {"source", "symbol", "cases"}), (CompileVelvet, {"source"}), (VerifyVelvet, {"source", "method"}), (EvalVelvet, {"source", "method", "args"})])
 def test_language_tool_schema(tool: type[Tool], fields: set[str]) -> None:
     function = tool.spec["function"]
     assert isinstance(function, dict)
@@ -496,11 +497,11 @@ def test_language_tool_schema(tool: type[Tool], fields: set[str]) -> None:
     params = function["parameters"]
     assert set(params["properties"]) == fields | {"timeout"}
     assert set(params["required"]) == fields - {"name"}
-    extra = {CompileLean: ("Status", "Result", "Tokens", "Diagnostics"), CompileVelvet: ("Workspace",), VerifyVelvet: ("VERIFIER",), EvalVelvet: ("SuiteResult", "TEMPLATE", "Source")}.get(tool, ())
+    extra = {CompileLean: ("Status", "Result", "Tokens", "Diagnostics"), RunPython: ("Status", "Result", "Diagnostics", "UV_RUN"), CompileVelvet: ("Workspace",), VerifyVelvet: ("VERIFIER",), EvalVelvet: ("SuiteResult", "TEMPLATE", "Source")}.get(tool, ())
     assert {key for key in vars(tool) if not key.startswith("_")} == {"name", "spec", "validator", *extra}
 
 
-@pytest.mark.parametrize("name,extra", [("compile_lean", {}), ("eval_lean", {"expression": "42"}), ("verify_lean_defs", {}), ("verify_lean_theorem", {"goal": "axiom x : True"}), ("compile_velvet", {}), ("verify_velvet", {"method": "identity"}), ("eval_velvet", {"method": "identity", "args": [1]})])
+@pytest.mark.parametrize("name,extra", [("compile_lean", {}), ("eval_lean", {"expression": "42"}), ("verify_lean_defs", {}), ("verify_lean_theorem", {"goal": "axiom x : True"}), ("run_python", {}), ("compile_velvet", {}), ("verify_velvet", {"method": "identity"}), ("eval_velvet", {"method": "identity", "args": [1]})])
 def test_language_tool_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, extra: dict[str, object]) -> None:
     args = {"source": Const.BODY, **extra}
     monkeypatch.setattr(Sandbox, "_execute", Mock(return_value=(None, b"")))
