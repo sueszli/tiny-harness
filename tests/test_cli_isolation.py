@@ -185,7 +185,7 @@ def test_pi_pinned_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         emit((Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json").read_text())
     """)
     profile = json.loads(_with_stub(tmp_path, monkeypatch, Pi, body)([]))
-    assert profile == {"providers": {"openai": {"api": "openai-responses", "baseUrl": "https://api.openai.com/v1", "models": [{"id": "gpt-6.3-astra", "reasoning": True, "contextWindow": 1_050_000, "maxTokens": 128_000}]}}}
+    assert profile == {"providers": {"openai": {"api": "openai-responses", "baseUrl": "https://api.openai.com/v1", "models": [{"id": "gpt-6.3-astra", "reasoning": True, "contextWindow": 1_050_000, "maxTokens": 128_000, "input": ["text", "image"]}]}}}
 
 
 def _setup_antigravity_dirs(tmp_path: Path) -> tuple[Path, Path, Path]:
