@@ -222,6 +222,13 @@ class EvalPython(Tool):
                 return False, None
 
     @staticmethod
+    def _encode_one(value: Any) -> dict[str, Any] | None:
+        return EvalPython._encode_value(value)
+
+    type Encoded = Annotated[dict[str, Any] | None, BeforeValidator(_encode_one)]
+    type Decoded = Annotated[tuple[bool, Any], BeforeValidator(_decode_value)]
+
+    @staticmethod
     def _extract_payload(out: bytes, markers: tuple[str, str]) -> tuple[dict[str, Any] | None, str | None]:
         start, end = f"\n{markers[0]}\n".encode(), f"\n{markers[1]}\n".encode()
         if out.count(start) != 1 or out.count(end) != 1 or out.index(start) > out.index(end):

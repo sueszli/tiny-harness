@@ -500,7 +500,7 @@ def test_language_tool_schema(tool: type[Tool], fields: set[str]) -> None:
     params = function["parameters"]
     assert set(params["properties"]) == fields | {"timeout"}
     assert set(params["required"]) == fields - {"name"}
-    extra = {CompileLean: ("Status", "Result", "Tokens", "Diagnostics"), RunPython: ("Status", "Result", "Diagnostics", "UV_RUN"), CompileVelvet: ("Workspace",), VerifyVelvet: ("VERIFIER",), EvalVelvet: ("SuiteResult", "TEMPLATE", "Source")}.get(tool, ())
+    extra = {CompileLean: ("Status", "Result", "Tokens", "Diagnostics"), RunPython: ("Status", "Result", "Diagnostics", "UV_RUN"), EvalPython: ("Encoded", "Decoded"), CompileVelvet: ("Workspace",), VerifyVelvet: ("VERIFIER",), EvalVelvet: ("SuiteResult", "TEMPLATE", "Source")}.get(tool, ())
     assert {key for key in vars(tool) if not key.startswith("_")} == {"name", "spec", "validator", *extra}
 
 
