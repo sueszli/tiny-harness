@@ -267,7 +267,7 @@ class HarnessWrapper(Model, abstract=True):
     _max_images: ClassVar[int] = 16
     _max_image_bytes: ClassVar[int] = 20 << 20
 
-    def _stdout_bounds(self, instructions: str) -> tuple[int, Callable[[bytes], bytes]]:
+    def _stdout_bounds(self, instructions: str, images: tuple[tuple[str, bytes], ...]) -> tuple[int, Callable[[bytes], bytes]]:
         return self.max_output, bytes
 
     @staticmethod
@@ -437,6 +437,10 @@ class HarnessWrapper(Model, abstract=True):
             staged.append((label, path))
         return staged
 
+    @staticmethod
+    def _native_images(_stack: ExitStack, _cwd: Path, _env: dict[str, str], _request: tuple[str, str | None, tuple[tuple[str, bytes], ...], float], _cleanup: Callable[[Popen[bytes]], None], /) -> tuple[Reply, str | None] | None:
+        return None
+
     def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
         assert not images, f"{self.binary} does not support images"
         return command, instructions
@@ -445,6 +449,8 @@ class HarnessWrapper(Model, abstract=True):
         assert type(self.max_output) is int and self.max_output > 0, f"{self.binary} failed: invalid output limit"
         with ExitStack() as stack:
             cwd, tmpdir, env = self._isolated(stack)
+            if images and (native := self._native_images(stack, cwd, env, (instructions, schema, images, time.monotonic() + self.timeout), HarnessWrapper._kill_group)) is not None:
+                return native
             command, stdin = self._command(str(cwd), instructions, schema)
             staged = HarnessWrapper._stage_images(tmpdir, images)
             command, final_instructions = self._attach_images(command, instructions, staged)
@@ -459,7 +465,7 @@ class HarnessWrapper(Model, abstract=True):
                 stdin_file.write(stdin.encode("utf-8"))
                 stdin_file.seek(0)
                 stdin_arg = stdin_file
-            code, out, err = self._run(stack, command, cwd, env, time.monotonic() + self.timeout, stdin=stdin_arg, bounds=self._stdout_bounds(final_instructions))
+            code, out, err = self._run(stack, command, cwd, env, time.monotonic() + self.timeout, stdin=stdin_arg, bounds=self._stdout_bounds(final_instructions, images))
         return self._finish_cli(code, out, err, schema is not None)
 
     @override

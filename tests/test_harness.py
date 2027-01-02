@@ -700,7 +700,7 @@ def test_cli_backends_map_reasoning_effort_validate_and_isolate_instances(tmp_pa
 def _parse_cli(monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], stdout: str) -> str:
     with monkeypatch.context() as mp, tempfile.TemporaryDirectory() as root:
         if cls is Pi:
-            mp.setattr(Pi, "_stdout_bounds", lambda self, _instructions: (self.max_output, bytes))
+            mp.setattr(Pi, "_stdout_bounds", lambda self, _instructions, _images: (self.max_output, bytes))
         model, _ = fake_cli(Path(root), mp, cls, [stdout], raw=True)
         return model([])
 
@@ -1551,12 +1551,38 @@ def _assert_mm_engine_args_and_cli_grammar(tmp_path: Path, monkeypatch: pytest.M
     assert claude(tiny_msgs, [], response_grammar=schema)[1] is None and "--image" not in claude_runs[0][0]
 
 
+def _assert_antigravity_mm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiny_msgs: list[dict[str, Any]], ctx: tuple[dict[str, Any], str]) -> None:
+    schema, done = ctx
+    record = tmp_path / "agy_mm.jsonl"
+    replies = [done, done, '{"ok": true}']
+    stub = f"import json, os, sys\nfrom pathlib import Path\nrec = Path({str(record)!r})\nq = Path({str(tmp_path / 'agy_q.json')!r})\nitems = json.loads(q.read_text())\nreply = items.pop(0)\nq.write_text(json.dumps(items))\nif sys.argv[1:2] == ['acp']:\n    reqs = []\n    for line in sys.stdin:\n        msg = json.loads(line)\n        reqs.append(msg)\n        m, i = msg['method'], msg['id']\n        if m == 'initialize':\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'agentCapabilities': {{'promptCapabilities': {{'image': True}}}}}}}}), flush=True)\n        elif m == 'session/new':\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'sessionId': 's1'}}}}), flush=True)\n        elif m == 'session/set_model':\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{}}}}), flush=True)\n        elif m == 'session/prompt':\n            print(json.dumps({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 's1', 'update': {{'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': reply}}}}}}}}), flush=True)\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'stopReason': 'end_turn', 'usage': {{'outputTokens': 5}}}}}}), flush=True)\n    with rec.open('a') as h:\n        h.write(json.dumps({{'argv': sys.argv[1:], 'reqs': reqs}}) + '\\n')\nelse:\n    with rec.open('a') as h:\n        h.write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n    print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': reply, 'usage': {{'output_tokens': 5}}}}}}))\n"
+    (tmp_path / "agy_q.json").write_text(json.dumps(replies))
+    bin_dir = tmp_path / "agy_bin"
+    bin_dir.mkdir()
+    script = bin_dir / "agy"
+    script.write_text(f"#!{sys.executable}\n{stub}\n")
+    script.chmod(0o755)
+    register_stub(script)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
+    agy = Antigravity(model="gemini-4-neon", reasoning_effort="low")
+    assert agy([{"role": "user", "content": "text only"}], [])[1] is None
+    assert agy(tiny_msgs, [])[1] is None
+    g_reply, g_err = agy(tiny_msgs, [], response_grammar=schema)
+    assert g_err is None and g_reply.content == '{"ok": true}'
+    entries = [json.loads(line) for line in record.read_text().splitlines()]
+    assert entries[0]["argv"][:3] == ["-p=", "--input-format", "stream-json"] and "--json-schema" in entries[0]["argv"]
+    for entry in entries[1:]:
+        assert entry["argv"] == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"]
+        blocks = entry["reqs"][-1]["params"]["prompt"]
+        assert [b["type"] for b in blocks] == ["text", "text", "image"] and blocks[1]["text"] == "Rendered image: tiny" and blocks[2]["mimeType"] == "image/png"
+
+
 def test_multimodal_compatibility_and_openai_vllm_cli_image_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert Openai.supports_images is True and Codex.supports_images is True and Model.supports_images is False and HarnessWrapper.supports_images is False
-    assert Claude.supports_images is True and all(not cls.supports_images for cls in (Antigravity, Pi))
+    assert all(cls.supports_images is True for cls in (Openai, Codex, Claude, Pi, Antigravity)) and Model.supports_images is False and HarnessWrapper.supports_images is False
     done = json.dumps({"content": "Done.", "calls": []})
     _assert_openai_mm(tmp_path, monkeypatch, done)
     q27, engine, tiny_msgs, base_len = _assert_vllm_mm(portal, tmp_path)
     schema: dict[str, Any] = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
     _assert_vllm_mm_limits_and_grammar(portal, monkeypatch, q27, (engine, tiny_msgs, base_len, schema))
     _assert_mm_engine_args_and_cli_grammar(tmp_path, monkeypatch, tiny_msgs, (schema, done))
+    _assert_antigravity_mm(tmp_path, monkeypatch, tiny_msgs, (schema, done))

@@ -33,6 +33,8 @@ class _C:
     CLAUDE_LABEL = "../../etc/passwd\n--evil"
     CODEX_MODEL = "gpt-6.2-sol"
     PI_MODEL = "gpt-6.3-astra"
+    PI_LABELS = ("--tools=bash", "@/etc/passwd\n2. spoof")
+    PI_CALL: ClassVar[dict[str, Any]] = {"content": "ok", "calls": [{"name": "probe", "arguments": json.dumps({"x": 1})}]}
 
     def __new__(cls) -> None:
         return None
@@ -385,6 +387,61 @@ def test_pi_streaming_updates_length_stop_and_input_limit_override(tmp_path: Pat
         assert len_err == "error: reply cut off. think less" and len_reply.error == "length" and len_reply.model == expected_model
 
 
+def _noisy_png(seed: int) -> bytes:
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (64, 64), bytes((i * seed) % 251 for i in range(64 * 64 * 3))).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _install_pi_echo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply_text: str) -> Path:
+    record = tmp_path / "record.json"
+    script = f"RECORD = {str(record)!r}\nFINAL = {_pi_end(reply_text)!r}\nimport base64, json, os, sys\nraw = {{f: open(f, 'rb').read() for f in (a[1:] for a in sys.argv if a.startswith('@'))}}\nstdin = sys.stdin.read()\nblocks = [{{'type': 'image', 'data': base64.b64encode(v).decode(), 'mimeType': 'image/png'}} for f, v in raw.items() if f.endswith('.png')]\nfiles = [[f, base64.b64encode(v).decode(), os.stat(f).st_mode & 0o777] for f, v in raw.items()]\nopen(RECORD, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': stdin, 'files': files}}))\nuser = {{'role': 'user', 'content': [{{'type': 'text', 'text': stdin}}, *blocks]}}\nfor event in ({{'type': 'message_start', 'message': user}}, {{'type': 'message_end', 'message': user}}, FINAL, {{'type': 'agent_end', 'messages': [user, FINAL['message']]}}):\n    print(json.dumps(event))\n"
+    _install_stub(tmp_path, monkeypatch, "pi", script)
+    return record
+
+
+def _assert_pi_reply(reply: Reply, err: str | None, structured: bool) -> None:
+    assert err is None and reply.usage["completion_tokens"] == 5
+    if structured:
+        assert json.loads(reply.content) == {"answer": "ok"} and reply.calls == []
+    else:
+        assert json.loads(reply.content) == _C.PI_CALL and reply.calls == [("probe", {"x": 1})]
+
+
+def _assert_pi_attachment_request(seen: dict[str, Any], pngs: tuple[bytes, ...]) -> None:
+    files = seen["files"]
+    assert [Path(path).name for path, _, _ in files] == ["labels.txt", "image-1.png", "image-2.png"] and seen["argv"][-3:] == [f"@{path}" for path, _, _ in files]
+    assert {"-p", "--no-tools", "--no-extensions", "--no-mcp", "--no-session", "--no-skills", "--no-context-files", "--no-prompt-templates"} <= set(seen["argv"])
+    assert [base64.b64decode(data) for _, data, _ in files[1:]] == list(pngs) and all(mode == 0o600 for _, _, mode in files)
+    assert not any(label in arg for label in _C.PI_LABELS for arg in seen["argv"]) and not any(label in seen["stdin"] for label in _C.PI_LABELS)
+    assert base64.b64decode(files[0][1]).decode() == f"Attached images (in order):\n1. {json.dumps(_C.PI_LABELS[0])}\n2. {json.dumps(_C.PI_LABELS[1])}"
+
+
+def _assert_pi_image_limits(pi: Pi, record: Path, png: bytes, grammar: dict[str, Any] | None) -> None:
+    record.unlink()
+    for bad in ((("p", png),) * 17, (("big", b"\x89PNG\r\n\x1a\n" + b"x" * (20 << 20)),)):
+        reply, err = pi([{"role": "tool", "content": "ok", "images": bad}], [], response_grammar=grammar)
+        assert err == "error: context full. your last reply was dropped. call compact alone" and reply.model is None and not record.exists()
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_pi_native_png_attachments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, structured: bool) -> None:
+    record = _install_pi_echo(tmp_path, monkeypatch, '{"answer":"ok"}' if structured else json.dumps(_C.PI_CALL))
+    grammar = _C.SCHEMA if structured else None
+    pngs = (_noisy_png(7), _noisy_png(13))
+    tool = {"role": "tool", "content": "ok", "images": tuple(zip(_C.PI_LABELS, pngs, strict=True))}
+    pi = Pi(timeout=5, max_output=512)
+    reply, err = pi([*_C.MSG, tool], [], response_grammar=grammar)
+    _assert_pi_reply(reply, err, structured)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    _assert_pi_attachment_request(seen, pngs)
+    text_reply, text_err = pi([*_C.MSG, tool | {"images": ()}], [], response_grammar=grammar)
+    text_only = json.loads(record.read_text(encoding="utf-8"))
+    _assert_pi_reply(text_reply, text_err, structured)
+    assert text_only["files"] == [] and text_only["argv"] == seen["argv"][:-3] and reply.usage["prompt_tokens"] == text_reply.usage["prompt_tokens"] + 2 * 2000
+    _assert_pi_image_limits(pi, record, pngs[0], grammar)
+
+
 def _seed_isolation_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_rel: str) -> Path:
     host_home = tmp_path / "host_home"
     auth_file = host_home / auth_rel
@@ -608,3 +665,67 @@ def test_codex_disables_code_mode_and_writes_ephemeral_no_tool_catalog(tmp_path:
     assert spec["slug"] == cli.model and spec["display_name"] == cli.model and spec["context_window"] == cli.context_window
     assert spec["default_reasoning_level"] == expected_effort and spec["supported_reasoning_levels"] == ([{"effort": expected_effort, "description": expected_effort}] if expected_effort is not None else [])
     assert spec["tool_mode"] == "direct" and spec["shell_type"] == "disabled" and spec["multi_agent_version"] == "disabled" and spec["apply_patch_tool_type"] is None and spec["experimental_supported_tools"] == [] and spec["supports_search_tool"] is False and spec["input_modalities"] == ["text", "image"]
+
+
+def _acp_stub_script(record: Path, response: str, *, extra_updates: tuple[dict[str, Any], ...] = (), server_req: dict[str, Any] | None = None, result_override: dict[str, Any] | None = None, init_image: bool = True, set_model_error: str | None = None, stderr_bytes: int = 0) -> str:
+    return f"import json, os, sys\nfrom pathlib import Path\nreqs = []\nhome = Path(os.environ['HOME'])\nfound = {{str(p.relative_to(home)): os.readlink(p) if p.is_symlink() else 'regular' for p in home.rglob('*') if p.is_symlink() or p.is_file()}}\nsettings = (Path(os.environ['ANTIGRAVITY_APP_DATA_DIR']) / 'settings.json').read_text(encoding='utf-8')\nfor line in sys.stdin:\n    msg = json.loads(line)\n    reqs.append(msg)\n    m, i = msg['method'], msg['id']\n    if m == 'initialize':\n        print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'agentCapabilities': {{'promptCapabilities': {{'image': {init_image!r}}}}}}}}}), flush=True)\n    elif m == 'session/new':\n        print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'sessionId': 'sid-1'}}}}), flush=True)\n    elif m == 'session/set_model':\n        if {set_model_error!r} is not None:\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'error': {{'code': -32602, 'message': {set_model_error!r}}}}}), flush=True)\n        else:\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{}}}}), flush=True)\n    elif m == 'session/prompt':\n        if {stderr_bytes!r}:\n            sys.stderr.write('e' * {stderr_bytes!r})\n            sys.stderr.flush()\n        if {server_req!r} is not None:\n            print(json.dumps({server_req!r}), flush=True)\n        for u in {list(extra_updates)!r}:\n            print(json.dumps({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sid-1', 'update': u}}}}), flush=True)\n        print(json.dumps({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sid-1', 'update': {{'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': {response!r}}}}}}}}}), flush=True)\n        res = {result_override!r} if {result_override!r} is not None else {{'stopReason': 'end_turn', 'usage': {{'outputTokens': 7}}}}\n        print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': res}}), flush=True)\nPath({str(record)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'cwd': os.getcwd(), 'home': str(home), 'tmpdir': os.environ['TMPDIR'], 'env': dict(os.environ), 'found': found, 'settings': json.loads(settings), 'reqs': reqs}}), encoding='utf-8')\n"
+
+
+def test_antigravity_attaches_real_png_images_via_acp_and_enforces_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth_file = _seed_isolation_env(tmp_path, monkeypatch, ".gemini/antigravity-cli/antigravity-oauth-token")
+    record = tmp_path / "agy_img.json"
+    _install_stub(tmp_path, monkeypatch, "agy", _acp_stub_script(record, '{"answer":"saw pngs"}', extra_updates=({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}}, {"sessionUpdate": "usage_update", "used": 10})))
+    png1, png2, cli = _png_bytes((220, 30, 30)), _png_bytes((30, 80, 225)), Antigravity(model="gemini-4-neon", reasoning_effort="low", timeout=5)
+    assert cli.supports_images is True
+    reply, err = cli([{"role": "user", "content": "inspect", "images": (("../../etc/passwd\n--evil", png1), ("page 2", png2))}], [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "saw pngs"} and reply.usage["completion_tokens"] == 7 and reply.model is None
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["argv"] == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"] and seen["settings"] == {"toolPermission": "strict", "permissions": {"deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]}}
+    assert seen["found"] == {".gemini/antigravity-cli/antigravity-oauth-token": str(auth_file), ".gemini/antigravity-cli/settings.json": "regular"}
+    assert not ({"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GIT_DIR"} & set(seen["env"])) and not any(Path(seen[k]).exists() for k in ("cwd", "home", "tmpdir"))
+    assert [r["method"] for r in seen["reqs"]] == ["initialize", "session/new", "session/set_model", "session/prompt"] and seen["reqs"][2]["params"] == {"sessionId": "sid-1", "modelId": "gemini-4-neon-low"}
+    blocks = seen["reqs"][3]["params"]["prompt"]
+    assert [b["type"] for b in blocks] == ["text", "text", "image", "text", "image"]
+    assert json.dumps(_C.SCHEMA) in blocks[0]["text"] and '"images"' not in blocks[0]["text"] and blocks[1]["text"] == "Rendered image: ../../etc/passwd\n--evil" and blocks[3]["text"] == "Rendered image: page 2"
+    assert [base64.b64decode(blocks[2]["data"]), base64.b64decode(blocks[4]["data"])] == [png1, png2]
+    record.unlink()
+    _, bad_err = cli([{"role": "user", "content": "pdf", "images": (("doc", b"%PDF-1.4\n"),)}], [], response_grammar=_C.SCHEMA)
+    _, count_err = cli([{"role": "user", "content": "many", "images": tuple((f"p{i}", png1) for i in range(17))}], [], response_grammar=_C.SCHEMA)
+    _, bytes_err = cli([{"role": "user", "content": "big", "images": (("big", png1 + b"0" * (20 << 20)),)}], [], response_grammar=_C.SCHEMA)
+    cli.max_prompt_tokens = 1500
+    _, tok_err = cli([{"role": "user", "content": "tok", "images": (("p1", png1),)}], [], response_grammar=_C.SCHEMA)
+    assert bad_err is not None and "invalid PNG image attachment" in bad_err and count_err == bytes_err == tok_err == Antigravity.context_full_error and not record.exists()
+
+
+def test_antigravity_acp_rejects_tools_and_protocol_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record, png = tmp_path / "acp_err.json", _png_bytes((10, 200, 10))
+    img_msg = [{"role": "user", "content": "inspect", "images": (("p1", png),)}]
+    for extra, srv in ((({"sessionUpdate": "tool_call", "name": "run_command"},), None), (({"sessionUpdate": "tool_call_update"},), None), (({"sessionUpdate": "unknown_event"},), None), ((), {"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {}})):
+        _install_stub(tmp_path, monkeypatch, "agy", _acp_stub_script(record, '{"answer":"ok"}', extra_updates=extra, server_req=srv))
+        reply, err = Antigravity(timeout=5)(img_msg, [], response_grammar=_C.SCHEMA)
+        assert err is not None and "used its own tools" in err and reply.model is None and reply.error is None
+    for kw in ({"init_image": False}, {"set_model_error": "Unknown model ID"}, {"result_override": {"stopReason": "refusal", "usage": {"outputTokens": 1}}}, {"result_override": {"stopReason": "end_turn", "usage": {"outputTokens": -1}}}, {"result_override": {"stopReason": "end_turn", "usage": {"outputTokens": True}}}):
+        _install_stub(tmp_path, monkeypatch, "agy", _acp_stub_script(record, '{"answer":"ok"}', **kw))
+        reply, err = Antigravity(timeout=5)(img_msg, [], response_grammar=_C.SCHEMA)
+        assert err is not None and reply.model is None and reply.error is None
+    _install_stub(tmp_path, monkeypatch, "agy", _acp_stub_script(record, '{"answer":"part', result_override={"stopReason": "max_tokens", "usage": None}))
+    cut_reply, cut_err = Antigravity(timeout=5)(img_msg, [], response_grammar=_C.SCHEMA)
+    assert cut_err == "error: reply cut off. think less" and cut_reply.error == "length" and cut_reply.usage["completion_tokens"] == 0
+    for bad_text, expected_err in (("{bad", "malformed"), ('{"answer":1}', "schema")):
+        _install_stub(tmp_path, monkeypatch, "agy", _acp_stub_script(record, bad_text))
+        g_reply, g_err = Antigravity(timeout=5)(img_msg, [], response_grammar=_C.SCHEMA)
+        assert g_err is not None and g_reply.error == expected_err
+
+
+def test_antigravity_acp_timeout_overflow_and_large_stdin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record, png = tmp_path / "acp_big.json", _png_bytes((10, 20, 220))
+    _install_stub(tmp_path, monkeypatch, "agy", _acp_stub_script(record, '{"answer":"big ok"}', stderr_bytes=131072))
+    big_msg = [{"role": "user", "content": "p" * 20000, "images": (("p1", png),)}]
+    reply, err = Antigravity(timeout=5, max_output=262144)(big_msg, [], response_grammar=_C.SCHEMA)
+    assert err is None and json.loads(reply.content) == {"answer": "big ok"}
+    _install_stub(tmp_path, monkeypatch, "agy", "import time\ntime.sleep(10)")
+    t_reply, t_err = Antigravity(timeout=0.2)([{"role": "user", "content": "hi", "images": (("p1", png),)}], [], response_grammar=_C.SCHEMA)
+    assert t_err is not None and "timed out" in t_err and t_reply.model is None
+    _install_stub(tmp_path, monkeypatch, "agy", "import sys\ntry:\n    while True:\n        sys.stdout.write('x' * 4096)\nexcept BrokenPipeError:\n    pass")
+    o_reply, o_err = Antigravity(timeout=5, max_output=256)([{"role": "user", "content": "hi", "images": (("p1", png),)}], [], response_grammar=_C.SCHEMA)
+    assert o_err is not None and o_reply.error == "length" and o_reply.model is None
