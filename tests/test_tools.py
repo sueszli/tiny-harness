@@ -490,7 +490,7 @@ def eval_velvet_suite(source: str, *, tests: str) -> str:
     return "pass" if status == "ok" else status
 
 
-@pytest.mark.parametrize("tool,fields", [(CompileLean, {"source"}), (EvalLean, {"source", "expression"}), (VerifyLeanDefs, {"source"}), (VerifyLeanTheorem, {"source", "goal", "name"}), (RunPython, {"source"}), (EvalPython, {"source", "symbol", "cases"}), (CompileVelvet, {"source"}), (VerifyVelvet, {"source", "method"}), (EvalVelvet, {"source", "method", "args"})])
+@pytest.mark.parametrize("tool,fields", [(CompileLean, {"source"}), (EvalLean, {"source", "expression"}), (VerifyLeanDefs, {"source"}), (VerifyLeanTheorem, {"source", "goal", "name"}), (RunPython, {"source"}), (EvalPython, {"source", "function_name", "cases"}), (CompileVelvet, {"source"}), (VerifyVelvet, {"source", "method"}), (EvalVelvet, {"source", "method", "args"})])
 def test_language_tool_schema(tool: type[Tool], fields: set[str]) -> None:
     function = tool.spec["function"]
     assert isinstance(function, dict)

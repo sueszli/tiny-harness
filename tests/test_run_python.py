@@ -143,16 +143,19 @@ def test_eval_python_ignores_stdout_stderr_and_unlinks_cases() -> None:
     """)
     res = EvalPython(source, "check", [(3,), (4,)])
     assert res == {"status": "ok", "execution_mode": "bwrap", "results": [{"ok": True, "value": 6}, {"ok": True, "value": 8}], "reason": None}
-    empty = EvalPython(source, "check", [])
+    empty = EvalPython(source=source, function_name="check", cases=[])
     assert empty == {"status": "ok", "execution_mode": "bwrap", "results": [], "reason": None}
 
 
 def test_eval_python_failures_timeout_and_infra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert EvalPython("def f(x): return x", "bad name", [(1,)])["status"] == "fail"
+    bad_name = EvalPython("def f(x): return x", "bad name", [(1,)])
+    assert bad_name["status"] == "fail" and "function_name" in (bad_name["reason"] or "")
     assert EvalPython("def f(x): return x\0", "f", [(1,)])["status"] == "fail"
     assert EvalPython("def broken(:\n", "f", [(1,)])["status"] == "fail"
-    assert EvalPython("x = 1\n", "missing", [(1,)])["status"] == "fail"
-    assert EvalPython("x = 1\n", "x", [(1,)])["status"] == "fail"
+    missing = EvalPython("x = 1\n", "missing", [(1,)])
+    assert missing["status"] == "fail" and "function_name" in (missing["reason"] or "")
+    not_callable = EvalPython("x = 1\n", "x", [(1,)])
+    assert not_callable["status"] == "fail" and "function_name" in (not_callable["reason"] or "")
     assert EvalPython("def f(x): return {'a': x}\n", "f", [(1,)])["status"] == "fail"
     assert EvalPython("def f():\n    a = []\n    a.append(a)\n    return a\n", "f", [()])["status"] == "fail"
     assert EvalPython("import sys\ndef f(): sys.exit(0)\n", "f", [()])["status"] == "fail"
@@ -198,7 +201,7 @@ def test_sandbox_uv_mount_is_opt_in_and_binds_only_executable(tmp_path: Path, mo
 
 
 def test_execution_loop_dispatches_run_python_and_eval_python(tmp_path: Path) -> None:
-    calls: list[tuple[str, dict[str, object]]] = [("run_python", {"source": "print(6 * 7)"}), ("eval_python", {"source": "def add(a, b): return a + b", "symbol": "add", "cases": [[2, 3], [10, -4]]})]
+    calls: list[tuple[str, dict[str, object]]] = [("run_python", {"source": "print(6 * 7)"}), ("eval_python", {"source": "def add(a, b): return a + b", "function_name": "add", "cases": [[2, 3], [10, -4]]})]
     (step,) = ExecutionLoop(None, calls, Sandbox(tmp_path), tools=[RunPython, EvalPython])
     assert json.loads(step.outputs[0]) == ["ok", "42\n"]
     assert json.loads(step.outputs[1]) == {"status": "ok", "execution_mode": "bwrap", "results": [{"ok": True, "value": 5}, {"ok": True, "value": 6}], "reason": None}
