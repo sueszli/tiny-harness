@@ -40,7 +40,7 @@ packages = ["tiny_harness", "tiny_harness.agents", "tiny_harness.llms", "tiny_ha
 
 [tool.setuptools.package-dir]
 "" = "."
-"tiny_harness-stubs" = "typings/tiny_harness"
+"tiny_harness-stubs" = "typings"
 
 [tool.setuptools.package-data]
 "*" = ["*.pyi", "py.typed"]
