@@ -94,6 +94,11 @@ class EvalPython(Tool):
                     if type(val) in (list, tuple):
                         items = [encode(x, depth + 1) for x in val]
                         return {"t": type(val).__name__, "v": items} if all(x is not None for x in items) else None
+                    if type(val) is dict:
+                        if not all(type(k) is str for k in val):
+                            return None
+                        pairs = [[k, encode(v, depth + 1)] for k, v in val.items()]
+                        return {"t": "dict", "v": pairs} if all(p[1] is not None for p in pairs) else None
                     return None
 
                 def decode(tag):
@@ -108,6 +113,8 @@ class EvalPython(Tool):
                         return float(tag["v"])
                     if kind in ("list", "tuple"):
                         return (list if kind == "list" else tuple)(decode(x) for x in tag["v"])
+                    if kind == "dict":
+                        return {k: decode(v) for k, v in tag["v"]}
                     raise ValueError(kind)
 
                 path, function_name, start, end, payload_path = sys.argv[1:6]
@@ -172,6 +179,11 @@ class EvalPython(Tool):
             case list() | tuple() if type(value) in (list, tuple):
                 items = [EvalPython._encode_value(item, depth + 1) for item in value]
                 return {"t": type(value).__name__, "v": items} if all(item is not None for item in items) else None
+            case dict() if type(value) is dict:
+                if not all(type(k) is str for k in value):
+                    return None
+                pairs = [[k, EvalPython._encode_value(v, depth + 1)] for k, v in value.items()]
+                return {"t": "dict", "v": pairs} if all(pair[1] is not None for pair in pairs) else None
             case _:
                 return None
 
@@ -190,34 +202,50 @@ class EvalPython(Tool):
         return encoded
 
     @staticmethod
-    def _decode_seq(kind: str, raw: Any) -> tuple[bool, Any]:
+    def _decode_seq(kind: str, raw: Any, depth: int) -> tuple[bool, Any]:
         if not isinstance(raw, list):
             return False, None
-        decoded = [EvalPython._decode_value(item) for item in raw]
+        decoded = [EvalPython._decode_value(item, depth + 1) for item in raw]
         if not all(ok for ok, _ in decoded):
             return False, None
         vals = [val for _, val in decoded]
         return True, vals if kind == "list" else tuple(vals)
 
     @staticmethod
-    def _decode_value(tag: Any) -> tuple[bool, Any]:
-        if not isinstance(tag, dict) or "t" not in tag:
+    def _decode_dict(raw: Any, depth: int) -> tuple[bool, Any]:
+        if not isinstance(raw, list):
+            return False, None
+        out: dict[str, Any] = {}
+        for pair in raw:
+            if not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not str or pair[0] in out:
+                return False, None
+            ok, val = EvalPython._decode_value(pair[1], depth + 1)
+            if not ok:
+                return False, None
+            out[pair[0]] = val
+        return True, out
+
+    @staticmethod
+    def _decode_value(tag: Any, depth: int = 0) -> tuple[bool, Any]:
+        if depth > 64 or type(tag) is not dict or "t" not in tag:
             return False, None
         match tag["t"]:
-            case "none":
+            case "none" if set(tag) == {"t"}:
                 return True, None
-            case "bool" if type(tag.get("v")) is bool:
+            case "bool" if set(tag) == {"t", "v"} and type(tag["v"]) is bool:
                 return True, tag["v"]
-            case "int" if type(tag.get("v")) is int:
+            case "int" if set(tag) == {"t", "v"} and type(tag["v"]) is int:
                 return True, tag["v"]
-            case "str" if type(tag.get("v")) is str:
+            case "str" if set(tag) == {"t", "v"} and type(tag["v"]) is str:
                 return True, tag["v"]
-            case "rat" if type(tag.get("n")) is int and type(tag.get("d")) is int and tag["d"] != 0:
+            case "rat" if set(tag) == {"t", "n", "d"} and type(tag["n"]) is int and type(tag["d"]) is int and tag["d"] != 0:
                 return True, Fraction(tag["n"], tag["d"])
-            case "float" if tag.get("v") in ("nan", "inf", "-inf") or type(tag.get("v")) in (int, float):
+            case "float" if set(tag) == {"t", "v"} and (tag["v"] in ("nan", "inf", "-inf") or type(tag["v"]) in (int, float)):
                 return True, float(tag["v"])
-            case ("list" | "tuple") as kind:
-                return EvalPython._decode_seq(kind, tag.get("v"))
+            case ("list" | "tuple") as kind if set(tag) == {"t", "v"}:
+                return EvalPython._decode_seq(kind, tag["v"], depth)
+            case "dict" if set(tag) == {"t", "v"}:
+                return EvalPython._decode_dict(tag["v"], depth)
             case _:
                 return False, None
 
@@ -225,8 +253,12 @@ class EvalPython(Tool):
     def _encode_one(value: Any) -> dict[str, Any] | None:
         return EvalPython._encode_value(value)
 
+    @staticmethod
+    def _decode_one(tag: Any) -> tuple[bool, Any]:
+        return EvalPython._decode_value(tag)
+
     type Encoded = Annotated[dict[str, Any] | None, BeforeValidator(_encode_one)]
-    type Decoded = Annotated[tuple[bool, Any], BeforeValidator(_decode_value)]
+    type Decoded = Annotated[tuple[bool, Any], BeforeValidator(_decode_one)]
 
     @staticmethod
     def _extract_payload(out: bytes, markers: tuple[str, str]) -> tuple[dict[str, Any] | None, str | None]:

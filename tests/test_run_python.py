@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
+from pydantic import TypeAdapter
 
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
@@ -156,13 +157,13 @@ def test_eval_python_failures_timeout_and_infra(tmp_path: Path, monkeypatch: pyt
     assert missing["status"] == "fail" and "function_name" in (missing["reason"] or "")
     not_callable = EvalPython("x = 1\n", "x", [(1,)])
     assert not_callable["status"] == "fail" and "function_name" in (not_callable["reason"] or "")
-    assert EvalPython("def f(x): return {'a': x}\n", "f", [(1,)])["status"] == "fail"
+    assert EvalPython("def f(x): return {x}\n", "f", [(1,)])["status"] == "fail"
     assert EvalPython("def f():\n    a = []\n    a.append(a)\n    return a\n", "f", [()])["status"] == "fail"
     assert EvalPython("import sys\ndef f(): sys.exit(0)\n", "f", [()])["status"] == "fail"
     assert EvalPython("def f():\n    while True:\n        pass\n", "f", [()], timeout=0.5)["status"] == "timeout"
     with monkeypatch.context() as ctx:
         ctx.setattr(Sandbox, "_execute", Mock(side_effect=AssertionError("unexpected launch")))
-        assert EvalPython("def f(x): return x", "f", [({"a": 1},)])["status"] == "fail"
+        assert EvalPython("def f(x): return x", "f", [({1, 2},)])["status"] == "fail"
     with monkeypatch.context() as ctx:
         ctx.setattr(Sandbox, "_execute", Mock(side_effect=AssertionError("private secret")))
         infra = EvalPython("def f(x): return x", "f", [(1,)])
@@ -198,6 +199,37 @@ def test_sandbox_uv_mount_is_opt_in_and_binds_only_executable(tmp_path: Path, mo
     monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     with pytest.raises(AssertionError, match="uv executable unavailable"):
         Sandbox(work, uv=True)(["true"], 5)
+
+
+def test_eval_python_dict_round_trip_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    sample = {"b": 1, "a": (True, Fraction(1, 3), -0.0, {"k": [None, "z"]})}
+    res = EvalPython("def echo(x): return x\n", "echo", [(sample,)])
+    assert res["status"] == "ok" and res["reason"] is None
+    mapping = res["results"][0]["value"]
+    assert type(mapping) is dict and list(mapping.keys()) == ["b", "a"] and mapping["a"][1] == Fraction(1, 3) and math.copysign(1.0, mapping["a"][2]) == -1.0 and mapping["a"][3] == {"k": [None, "z"]}
+    assert EvalPython("def f(x): return {1: x}\n", "f", [(1,)])["status"] == "fail"
+    assert EvalPython("def f():\n    a = {}\n    a['x'] = a\n    return a\n", "f", [()])["status"] == "fail"
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Sandbox, "_execute", Mock(side_effect=AssertionError("unexpected launch")))
+        assert EvalPython("def f(x): return x", "f", [({1: "a"},)])["status"] == "fail"
+
+
+def test_eval_python_codec_strict_dict_validation() -> None:
+    encode, decode = TypeAdapter(EvalPython.Encoded).validate_python, TypeAdapter(EvalPython.Decoded).validate_python
+    enc = encode({"b": 1, "a": True})
+    assert enc == {"t": "dict", "v": [["b", {"t": "int", "v": 1}], ["a", {"t": "bool", "v": True}]]}
+    ok, val = decode(enc)
+    assert ok and list(val.keys()) == ["b", "a"] and val["a"] is True
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    assert encode({1: "a"}) is None and encode({"a": {1, 2}}) is None and encode(cyclic) is None
+    assert decode({"t": "dict", "v": [[1, {"t": "int", "v": 1}]]}) == (False, None)
+    assert decode({"t": "dict", "v": [["a", {"t": "int", "v": 1}], ["a", {"t": "int", "v": 2}]]}) == (False, None)
+    assert decode({"t": "none", "extra": 1}) == (False, None)
+    deep: dict[str, object] = {"t": "none"}
+    for _ in range(70):
+        deep = {"t": "dict", "v": [["k", deep]]}
+    assert decode(deep) == (False, None)
 
 
 def test_execution_loop_dispatches_run_python_and_eval_python(tmp_path: Path) -> None:
