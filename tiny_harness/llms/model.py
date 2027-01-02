@@ -277,6 +277,10 @@ class HarnessWrapper(Model, abstract=True):
     def _command(self, _tmp: str, _instructions: str, _schema: str | None, /) -> tuple[list[str], str | None]:
         assert False, f"{self.binary} must implement _command"
 
+    @staticmethod
+    def _image_input(_images: list[tuple[str, Path]], /) -> str | None:
+        return None
+
     def _parse(self, _events: list[dict[str, Any]], _stdout: str, _structured: bool = False, /) -> tuple[Reply, dict[str, Any] | None]:
         assert False, f"{self.binary} must implement _parse"
 
@@ -442,9 +446,11 @@ class HarnessWrapper(Model, abstract=True):
         with ExitStack() as stack:
             cwd, tmpdir, env = self._isolated(stack)
             command, stdin = self._command(str(cwd), instructions, schema)
-            command, final_instructions = self._attach_images(command, instructions, HarnessWrapper._stage_images(tmpdir, images))
+            staged = HarnessWrapper._stage_images(tmpdir, images)
+            command, final_instructions = self._attach_images(command, instructions, staged)
             if stdin is None:
                 (cwd / "instructions.md").write_text(final_instructions)
+                stdin = self._image_input(staged)
             if schema is not None and self._supports_schema:
                 (cwd / "schema.json").write_text(schema)
             stdin_arg: int | IO[bytes] = subprocess.DEVNULL

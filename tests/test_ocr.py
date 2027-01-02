@@ -306,6 +306,24 @@ def test_targeted_review_corrects_bound_with_openai_and_preserves_rest(tmp_path:
     assert sent_imgs[0].getpixel((30, 30)) == (200, 30, 30) and sent_imgs[1].getpixel((50, 50)) == (30, 160, 40)
 
 
+def test_targeted_review_with_claude_sends_real_pngs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "claude_paper.pdf"
+    pages = _make_real_pdf(pdf)
+    fake_pdfium, _ = _fake_pypdfium2(pages, page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(_three_page_ocr_results())
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    locate_reply = json.dumps({"status": "found", "target_block_ids": ["p2b1"], "context_block_ids": ["p1b2"], "reason": "matched"})
+    verify_reply = json.dumps({"status": "ok", "edits": [{"block_id": "p2b1", "old_text": "|k| < N", "new_text": "|k| ≤ N"}], "notes": "fixed"})
+    claude, runs = fake_cli(tmp_path, monkeypatch, Claude, [locate_reply, verify_reply])
+    out = PdfOcr(pdf, tmp_path / "claude.md", reviewer=claude, review_prompt="Formalize Theorem 2")
+    assert "|k| ≤ N" in out.read_text(encoding="utf-8") and len(runs) == 2
+    assert "--input-format" not in runs[0][0] and runs[0][2]["input"] is None
+    assert "--input-format" in runs[1][0] and runs[1][0][-1] != "Reply as your instructions say."
+    blocks = json.loads(runs[1][2]["input"])["message"]["content"]
+    sent_imgs = [Image.open(io.BytesIO(base64.b64decode(block["source"]["data"]))).convert("RGB") for block in blocks if block["type"] == "image"]
+    assert len(sent_imgs) == 2 and sent_imgs[0].getpixel((30, 30)) == (200, 30, 30) and sent_imgs[1].getpixel((50, 50)) == (30, 160, 40)
+
+
 def test_targeted_review_with_codex_sends_real_pngs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf = tmp_path / "codex_paper.pdf"
     pages = _make_real_pdf(pdf)
@@ -355,9 +373,6 @@ def test_targeted_review_unchanged_and_validation_errors_before_ocr(tmp_path: Pa
     for rev, prompt, match in bad_cases:
         with pytest.raises(AssertionError, match=match):
             PdfOcr(pdf, out, reviewer=rev, review_prompt=prompt)
-    claude, _ = fake_cli(tmp_path, monkeypatch, Claude, [])
-    with pytest.raises(AssertionError, match="does not support images"):
-        PdfOcr(pdf, out, reviewer=claude, review_prompt="Theorem 2")
     assert init_calls == [] and out.read_text(encoding="utf-8") == "KEEP EXISTING\n"
     base = PdfOcr(pdf, tmp_path / "base.md").read_text(encoding="utf-8")
     no_edit = _FakeReviewer([_loc("found", ("p2b1",)), _ver("ok", notes="exact match")])

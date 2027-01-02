@@ -18,6 +18,7 @@ from PIL import Image
 
 from tests.cli_guard import register_stub
 from tiny_harness.llms.antigravity import Antigravity
+from tiny_harness.llms.claude import Claude
 from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import HarnessWrapper, Reply
 from tiny_harness.llms.pi import Pi
@@ -28,6 +29,8 @@ class _C:
     MSG: ClassVar[list[dict[str, Any]]] = [{"role": "user", "content": "hi"}]
     UNSET = object()
     AGY_MODEL = "gemini-4-neon-medium"
+    CLAUDE_PROMPT = "Reply as your instructions say."
+    CLAUDE_LABEL = "../../etc/passwd\n--evil"
     CODEX_MODEL = "gpt-6.2-sol"
     PI_MODEL = "gpt-6.3-astra"
 
@@ -522,6 +525,63 @@ def test_codex_attaches_ephemeral_png_images_and_enforces_limits(tmp_path: Path,
     cli.max_prompt_tokens = 1500
     _, tok_err = cli([{"role": "user", "content": "tok", "images": (("p1", png1),)}], [], response_grammar=_C.SCHEMA)
     assert count_err == bytes_err == tok_err == Codex.context_full_error and not record.exists()
+
+
+def _claude_recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Claude, Path]:
+    record, result = tmp_path / "claude_img.json", {"type": "result", "is_error": False, "result": "", "usage": {"output_tokens": 1}}
+    stub = f"import json, os, sys\nfrom pathlib import Path\nstdin = sys.stdin.read()\nPath({str(record)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'stdin': stdin, 'instructions': Path('instructions.md').read_text(encoding='utf-8')}}), encoding='utf-8')\nschema = json.loads(sys.argv[sys.argv.index('--json-schema') + 1])\nprint(json.dumps({result!r} | {{'structured_output': {{'answer': 'ok'}} if 'answer' in schema['properties'] else {{'content': 'ok', 'calls': []}}}}))\n"
+    _install_stub(tmp_path, monkeypatch, "claude", stub)
+    return Claude(timeout=5), record
+
+
+def _assert_claude_argv(seen: dict[str, Any]) -> None:
+    argv = seen["argv"]
+    assert {("--input-format", "stream-json"), ("--output-format", "stream-json"), ("--tools", ""), ("--setting-sources", "")} <= set(zip(argv, argv[1:], strict=False))
+    assert "--system-prompt-file" in argv and "--json-schema" in argv and _C.CLAUDE_PROMPT not in argv
+    assert not any("iVBOR" in arg or _C.CLAUDE_LABEL in arg or "image-" in arg for arg in argv)
+    assert _C.CLAUDE_LABEL not in seen["instructions"] and "iVBOR" not in seen["instructions"]
+
+
+def _assert_claude_event(stdin: str, pngs: list[bytes]) -> None:
+    line, trailing = stdin.split("\n")
+    event = json.loads(line)
+    blocks = event["message"]["content"]
+    assert trailing == "" and event["type"] == "user" and event["message"]["role"] == "user"
+    assert [block["type"] for block in blocks] == ["text", "text", "image", "text", "image"] and blocks[0]["text"] == _C.CLAUDE_PROMPT
+    assert json.dumps(_C.CLAUDE_LABEL) in blocks[1]["text"] and "untrusted" in blocks[1]["text"] and "page 2" in blocks[3]["text"]
+    images = [block["source"] for block in blocks if block["type"] == "image"]
+    assert all(source["type"] == "base64" and source["media_type"] == "image/png" for source in images)
+    assert [base64.b64decode(source["data"]) for source in images] == pngs
+
+
+def _assert_claude_limits(cli: Claude, record: Path, png: bytes) -> None:
+    record.unlink()
+    capped = Claude(timeout=5)
+    capped.max_prompt_tokens = 1500
+    send = lambda model, label, images: model([{"role": "user", "content": label, "images": images}], [], response_grammar=_C.SCHEMA)[1]
+    bad_err = send(cli, "pdf", (("doc", b"%PDF-1.4\n"),))
+    count_err = send(cli, "many", tuple((f"p{i}", png) for i in range(17)))
+    bytes_err = send(cli, "big", (("big", png + b"0" * (20 << 20)),))
+    tok_err = send(capped, "tok", (("p1", png),))
+    assert bad_err is not None and "invalid PNG image attachment" in bad_err
+    assert count_err == bytes_err == tok_err == Claude.context_full_error and not record.exists()
+
+
+def test_claude_sends_png_images_as_stream_json_user_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cli, record = _claude_recorder(tmp_path, monkeypatch)
+    pngs = [_png_bytes((220, 30, 30)), _png_bytes((30, 80, 225))]
+    messages = [{"role": "user", "content": "inspect", "images": ((_C.CLAUDE_LABEL, pngs[0]), ("page 2", pngs[1]))}]
+    assert cli.supports_images is True
+    for grammar in (_C.SCHEMA, None):
+        reply, err = cli(messages, [], response_grammar=grammar)
+        seen = json.loads(record.read_text(encoding="utf-8"))
+        assert err is None and reply.content
+        _assert_claude_argv(seen)
+        _assert_claude_event(seen["stdin"], pngs)
+    reply, err = cli([{"role": "user", "content": "text only"}], [], response_grammar=_C.SCHEMA)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert err is None and seen["stdin"] == "" and "--input-format" not in seen["argv"] and seen["argv"][-1] == _C.CLAUDE_PROMPT
+    _assert_claude_limits(cli, record, pngs[0])
 
 
 @pytest.mark.parametrize("case", [({"model": _C.CODEX_MODEL}, _C.UNSET, "xhigh"), ({"model": _C.CODEX_MODEL, "reasoning_effort": "medium"}, _C.UNSET, "medium"), ({"model": _C.CODEX_MODEL}, None, None)])
