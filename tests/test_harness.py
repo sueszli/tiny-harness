@@ -1578,8 +1578,7 @@ def _assert_antigravity_mm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiny
 
 
 def test_multimodal_compatibility_and_openai_vllm_cli_image_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert Openai.supports_images is True and Codex.supports_images is True and Antigravity.supports_images is True and Model.supports_images is False and HarnessWrapper.supports_images is False
-    assert Pi.supports_images is True and Claude.supports_images is False
+    assert all(cls.supports_images is True for cls in (Openai, Codex, Claude, Pi, Antigravity)) and Model.supports_images is False and HarnessWrapper.supports_images is False
     done = json.dumps({"content": "Done.", "calls": []})
     _assert_openai_mm(tmp_path, monkeypatch, done)
     q27, engine, tiny_msgs, base_len = _assert_vllm_mm(portal, tmp_path)
