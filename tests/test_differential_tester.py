@@ -1,0 +1,212 @@
+import json
+from collections.abc import Callable, Sequence
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from hypothesis import strategies as st
+
+from tiny_harness.main import ExecutionLoop
+from tiny_harness.sandbox import Sandbox
+from tiny_harness.tools.differential_tester import DifferentialTester
+from tiny_harness.tools.run_python import EvalPython
+from tiny_harness.tools.tool import discover_tools
+
+
+class Src:
+    IDENTITY = "def solve(x: int) -> int:\n    return x\n"
+    STEP = "def solve(x: int) -> int:\n    return x + (1 if x >= 50 else 0)\n"
+    DIV = "def solve(x: int) -> int:\n    return 1 // x\n"
+
+    def __new__(cls) -> None:
+        pass
+
+
+def _outcome(fn: Callable[..., Any], args: tuple[Any, ...]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "value": fn(*args)}
+    except Exception as exc:
+        return {"ok": False, "exception": {"type": type(exc).__name__, "message": str(exc)}}
+
+
+def _fake_eval(source: str, function_name: str, cases: Sequence[tuple[Any, ...]], timeout: float = 10.0) -> dict[str, Any]:
+    namespace: dict[str, Any] = {}
+    exec(source, namespace)
+    results = [_outcome(namespace[function_name], args) for args in cases]
+    return {"status": "ok", "execution_mode": "bwrap", "results": results, "reason": None}
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    mock = Mock(side_effect=_fake_eval)
+    monkeypatch.setattr("tiny_harness.tools.differential_tester.EvalPython", mock)
+    return mock
+
+
+@pytest.fixture
+def spy(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    mock = Mock(wraps=EvalPython)
+    monkeypatch.setattr("tiny_harness.tools.differential_tester.EvalPython", mock)
+    return mock
+
+
+def _returning(expression: str) -> str:
+    return f"from fractions import Fraction\n\n\ndef solve(x):\n    return {expression}\n"
+
+
+def _replay(*rows: list[Any]) -> dict[str, Any]:
+    return {"examples": list(rows), "max_examples": 0}
+
+
+def _cases(fake: Mock, source: str, options: dict[str, Any]) -> list[tuple[Any, ...]]:
+    fake.reset_mock()
+    DifferentialTester(source, source, options=options)
+    return fake.call_args_list[0].args[2]
+
+
+def test_schema_and_discovery() -> None:
+    params = DifferentialTester.spec["function"]["parameters"]
+    assert DifferentialTester.name == "differential_tester" and DifferentialTester in discover_tools()
+    assert list(params["properties"]) == ["original", "candidate", "function_name", "options"]
+    assert set(params["required"]) == {"original", "candidate"} and params["properties"]["function_name"]["default"] == "solve"
+
+
+def test_dispatch_runs_real_sandbox_in_two_batched_calls(tmp_path: Path, spy: Mock) -> None:
+    candidate = "def solve(x: int) -> int:\n    return x + 0\n"
+    calls = [("differential_tester", {"original": Src.IDENTITY, "candidate": candidate, "options": {"max_examples": 5}})]
+    (step,) = ExecutionLoop(None, calls, Sandbox(tmp_path), tools=[DifferentialTester])
+    report = json.loads(step.outputs[0])
+    assert report["status"] == "agree" and report["seed"] == 0 and report["counterexample"] is None
+    assert report["counts"]["evaluated"] > 0 and report["counts"]["mismatched"] == 0 and spy.call_count == 2
+
+
+def test_json_cannot_supply_trusted_strategies(tmp_path: Path) -> None:
+    options = {"strategies": {"x": 1}}
+    calls = [("differential_tester", {"original": Src.IDENTITY, "candidate": Src.IDENTITY, "options": options})]
+    (step,) = ExecutionLoop(None, calls, Sandbox(tmp_path), tools=[DifferentialTester])
+    assert step.outputs[0].startswith("error:") and "strategies" in step.outputs[0]
+
+
+def test_equal_functions_agree_with_default_seed(fake: Mock) -> None:
+    report = DifferentialTester(Src.IDENTITY, "def solve(x: int) -> int:\n    return x * 1\n")
+    assert report["status"] == "agree" and report["seed"] == 0 and fake.call_count == 2
+    assert report["counts"]["evaluated"] == report["counts"]["agreed"] > 1 and report["counts"]["mismatched"] == 0
+
+
+def test_seed_controls_generated_cases(fake: Mock) -> None:
+    first = _cases(fake, Src.IDENTITY, {"seed": 1})
+    assert first == _cases(fake, Src.IDENTITY, {"seed": 1}) and first != _cases(fake, Src.IDENTITY, {"seed": 2})
+    assert DifferentialTester(Src.IDENTITY, Src.IDENTITY, options={"seed": 7})["seed"] == 7
+
+
+def test_generated_failure_is_shrunk_and_replayed_fresh(fake: Mock) -> None:
+    report = DifferentialTester(Src.IDENTITY, Src.STEP, options={"max_examples": 200, "max_shrinks": 200})
+    example = report["counterexample"]
+    assert report["status"] == "mismatch" and example["args"] == [50] and example["shrunk"] is True and example["differing"] == ["value"]
+    assert example["original"] == {"ok": True, "value": 50} and example["candidate"] == {"ok": True, "value": 51}
+    calls = fake.call_args_list
+    probes = {call.args[2][0] for call in calls[2:-2]}
+    assert all(len(call.args[2]) == 1 for call in calls[2:]) and not probes & set(calls[0].args[2])
+    fake.reset_mock()
+    again = DifferentialTester(Src.IDENTITY, Src.STEP, options=example["replay"])
+    assert again["status"] == "mismatch" and again["counterexample"]["args"] == [50] and again["counterexample"]["shrunk"] is False
+    assert fake.call_count == 4 and again["counts"]["examples"] == 1
+
+
+def test_zero_shrink_budget_only_replays_the_first_failure(fake: Mock) -> None:
+    report = DifferentialTester(Src.IDENTITY, Src.STEP, options={"max_examples": 200, "max_shrinks": 0})
+    assert report["status"] == "mismatch" and report["counterexample"]["shrunk"] is False and fake.call_count == 4
+
+
+def test_real_sandbox_shrinks_and_confirms(spy: Mock) -> None:
+    report = DifferentialTester(Src.IDENTITY, "def solve(x: int) -> int:\n    return x + 1\n", options={"max_examples": 5, "max_shrinks": 5})
+    assert report["status"] == "mismatch" and report["counterexample"]["args"] == [0] and report["counterexample"]["shrunk"] is True
+    assert report["counterexample"]["candidate"] == {"ok": True, "value": 1} and spy.call_args_list[-1].args[2] == [(0,)]
+
+
+def test_exceptions_compare_by_type_and_never_pass_alone(fake: Mock) -> None:
+    both = DifferentialTester(Src.DIV, Src.DIV, options=_replay([0], [1]))
+    assert both["status"] == "agree" and both["counts"]["both_raised"] == 1 and both["counts"]["agreed"] == 1
+    only_raised = DifferentialTester(Src.DIV, Src.DIV, options=_replay([0]))
+    assert only_raised["status"] == "inconclusive" and only_raised["counterexample"] is None
+    kinds = DifferentialTester(Src.DIV, "def solve(x: int) -> int:\n    return [][0]\n", options=_replay([0]))
+    assert kinds["status"] == "mismatch" and kinds["counterexample"]["differing"] == ["exception.type"]
+    raised = DifferentialTester(Src.DIV, "def solve(x: int) -> int:\n    return 0\n", options=_replay([0]))
+    assert raised["status"] == "mismatch" and raised["counterexample"]["differing"] == ["ok"]
+    assert raised["counterexample"]["original"]["exception"]["type"] == "ZeroDivisionError"
+
+
+@pytest.mark.parametrize("left, right, differing", [("True", "1", ["value (bool vs int)"]), ("[1, [True]]", "[1, [1]]", ["value[1][0] (bool vs int)"]), ("(1, 2)", "[1, 2]", ["value (tuple vs list)"]), ("0.0", "-0.0", ["value"]), ("[1]", "[1, 2]", ["value (length 1 vs 2)"]), ("1", "1.0", ["value (int vs float)"]), ("Fraction(1, 2)", "0.5", ["value (Fraction vs float)"]), ("float('nan')", "float('nan')", []), ("-0.0", "-0.0", []), ("(1, [2.5, None], 'a')", "(1, [2.5, None], 'a')", []), ("Fraction(1, 3)", "Fraction(2, 6)", [])])
+def test_comparison_is_type_aware(fake: Mock, left: str, right: str, differing: list[str]) -> None:
+    report = DifferentialTester(_returning(left), _returning(right), options=_replay([0]))
+    assert report["status"] == ("mismatch" if differing else "agree")
+    assert differing == (report["counterexample"]["differing"] if differing else [])
+
+
+@pytest.mark.parametrize("original", ["def solve(:\n", "x = 1\n", "async def solve(x: int):\n    return x\n", "def solve(*args):\n    return 0\n", "def solve(x):\n    return x\n", "def solve(x: dict):\n    return x\n"])
+def test_unusable_reference_is_inconclusive_without_running(fake: Mock, original: str) -> None:
+    report = DifferentialTester(original, Src.IDENTITY)
+    assert report["status"] == "inconclusive" and report["reason"] and report["counterexample"] is None
+    fake.assert_not_called()
+
+
+def test_unannotated_reference_can_still_replay(fake: Mock) -> None:
+    source = "def solve(x):\n    return x\n"
+    assert DifferentialTester(source, source, options=_replay([1]))["status"] == "agree"
+
+
+@pytest.mark.parametrize("options", [{"max_examples": 501}, {"seed": -1}, {"timeout": 0}, {"max_shrinks": 201}, {"bogus": 1}, {"strategies": {"x": "no"}}, {"params": {"y": {"type": "int"}}}, {"examples": [[1, 2]]}, {"examples": [1]}, {"params": {"x": {"type": "int", "extra": 1}}}, {"params": {"x": {"type": "weird"}}}, {"params": {"x": {"type": "int", "min": 5, "max": 1}}}, {"params": {"x": {"type": "list", "items": {"type": "int"}, "max_size": 65}}}])
+def test_invalid_options_are_rejected_before_running(fake: Mock, options: dict[str, Any]) -> None:
+    with pytest.raises(AssertionError):
+        DifferentialTester(Src.IDENTITY, Src.IDENTITY, options=options)
+    fake.assert_not_called()
+
+
+def test_unsupported_example_value_is_inconclusive(fake: Mock) -> None:
+    report = DifferentialTester(Src.IDENTITY, Src.IDENTITY, options=_replay([{"unsupported": 1}]))
+    assert report["status"] == "inconclusive" and "unsupported" in report["reason"]
+    fake.assert_not_called()
+
+
+def test_specs_annotations_and_trusted_strategies_build_expected_values(fake: Mock) -> None:
+    plain = "def solve(x):\n    return x\n"
+    assert _cases(fake, plain, {"params": {"x": {"type": "int", "min": 3, "max": 3}}}) == [(3,)]
+    assert _cases(fake, plain, {"params": {"x": {"type": "sampled_from", "values": [{"t": "tuple", "v": [1, 2]}]}}}) == [((1, 2),)]
+    assert _cases(fake, plain, {"strategies": {"x": st.just(Fraction(1, 3))}}) == [(Fraction(1, 3),)]
+    flags = _cases(fake, plain, {"params": {"x": {"type": "list", "items": {"type": "bool"}, "max_size": 3}}})
+    assert flags and all(type(case[0]) is list and len(case[0]) <= 3 and all(type(flag) is bool for flag in case[0]) for case in flags)
+    annotated = 'def solve(a: list[int], b: tuple[int, ...], c: int | None, d: "str", e: tuple[bool, float]):\n    return 0\n'
+    for a, b, c, d, e in _cases(fake, annotated, {}):
+        assert type(a) is list and all(type(i) is int for i in a) and type(b) is tuple
+        assert c is None or type(c) is int
+        assert type(d) is str and type(e) is tuple and len(e) == 2 and type(e[0]) is bool and type(e[1]) is float
+
+
+def test_state_leak_between_batched_cases_is_not_reported_as_mismatch(fake: Mock) -> None:
+    stateful = "calls = []\n\n\ndef solve(x):\n    calls.append(x)\n    return x if len(calls) == 1 else x + 1\n"
+    report = DifferentialTester("def solve(x):\n    return x\n", stateful, options=_replay([1], [2]))
+    assert report["status"] == "inconclusive" and "replayed alone" in report["reason"] and report["counterexample"] is None
+    assert report["counts"]["mismatched"] == 1
+
+
+def test_real_sandbox_codec_round_trip_and_signed_zero(spy: Mock) -> None:
+    original = "def solve(a, b, c, d):\n    return [a, b, c, d]\n"
+    row = [{"t": "tuple", "v": [1, True]}, {"t": "rat", "n": 1, "d": 3}, {"t": "float", "v": "nan"}, -0.0]
+    agree = DifferentialTester(original, original, options=_replay(row))
+    assert agree["status"] == "agree" and agree["counts"]["agreed"] == 1 and spy.call_count == 2
+    report = DifferentialTester(original, "def solve(a, b, c, d):\n    return [a, b, c, 0.0]\n", options=_replay(row))
+    assert report["status"] == "mismatch" and report["counterexample"]["differing"] == ["value[3]"] and report["counterexample"]["args"] == row
+
+
+@pytest.mark.parametrize("candidate, timeout", [("def solve(x: int):\n    return {}\n", 10.0), ("y = 1\n", 10.0), ("def solve(x: int):\n    while True:\n        pass\n", 3.0)])
+def test_real_candidate_problems_are_inconclusive(candidate: str, timeout: float) -> None:
+    report = DifferentialTester(Src.IDENTITY, candidate, options={**_replay([1]), "timeout": timeout})
+    assert report["status"] == "inconclusive" and report["reason"].startswith("candidate:") and report["counterexample"] is None
+
+
+def test_sandbox_failure_is_infra_without_private_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Sandbox, "_execute", Mock(side_effect=AssertionError("private")))
+    report = DifferentialTester(Src.IDENTITY, Src.IDENTITY, options=_replay([1]))
+    assert report["status"] == "infra" and "private" not in report["reason"] and report["counterexample"] is None

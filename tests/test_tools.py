@@ -26,6 +26,7 @@ from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
 from tiny_harness.tools.bash import Bash
 from tiny_harness.tools.compact import Compact
+from tiny_harness.tools.differential_tester import DifferentialTester
 from tiny_harness.tools.edit import Edit
 from tiny_harness.tools.read import Read
 from tiny_harness.tools.run_lean import CompileLean, EvalLean, VerifyLeanDefs, VerifyLeanTheorem
@@ -76,7 +77,7 @@ def call(tool_call: tuple[str, dict[str, object]], cwd: Path) -> str:
 
 @pytest.fixture
 def core_tools() -> tuple[type[Tool], ...]:
-    return (Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalPython, EvalVelvet, LeanAuthor, LeanProver, PythonAuthor, Read, RunPython, VelvetAuthor, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write)
+    return (Bash, Compact, CompileLean, CompileVelvet, DifferentialTester, Edit, EvalLean, EvalPython, EvalVelvet, LeanAuthor, LeanProver, PythonAuthor, Read, RunPython, VelvetAuthor, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write)
 
 
 def test_agent_and_tool_namespaces() -> None:

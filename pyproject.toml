@@ -10,6 +10,7 @@ dependencies = [
     "boltons>=26.2.0",
     "click>=8.5.1",
     "httpx2>=2.16.2",
+    "hypothesis>=6.179.0",
     "jsonschema>=4.26.0",
     "jsonyx>=1.2.1",
     "lark>=1.2.2",
