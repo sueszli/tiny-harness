@@ -15,7 +15,9 @@ import pytest
 from PIL import Image, ImageDraw
 
 from tests import e2e_ocr
+from tests.cli_guard import register_stub
 from tests.test_harness import fake_cli, mock_openai, openai_payload
+from tiny_harness.llms.antigravity import Antigravity
 from tiny_harness.llms.claude import Claude
 from tiny_harness.llms.codex import Codex
 from tiny_harness.llms.model import Model, Reply
@@ -321,6 +323,33 @@ def test_targeted_review_with_codex_sends_real_pngs(tmp_path: Path, monkeypatch:
     verify_cmd = runs[1][0]
     image_args = [verify_cmd[i + 1] for i, arg in enumerate(verify_cmd) if arg == "--image"]
     assert len(image_args) == 2 and verify_cmd[-2:] == ["--", "Reply as your instructions say."] and all(not Path(p).exists() for p in image_args)
+
+
+def test_targeted_review_with_antigravity_sends_real_pngs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf, record = tmp_path / "agy_paper.pdf", tmp_path / "agy_ocr.jsonl"
+    pages = _make_real_pdf(pdf)
+    fake_pdfium, _ = _fake_pypdfium2(pages, page_width=60.0)
+    fake_ocr, _ = _fake_paddleocr(_three_page_ocr_results())
+    _install_fakes(monkeypatch, paddle=_fake_paddle(compiled=False, count=0), pypdfium2=fake_pdfium, paddleocr=fake_ocr)
+    locate_reply = json.dumps({"status": "found", "target_block_ids": ["p2b1"], "context_block_ids": ["p1b2"], "reason": "matched"})
+    verify_reply = json.dumps({"status": "ok", "edits": [{"block_id": "p2b1", "old_text": "|k| < N", "new_text": "|k| ≤ N"}], "notes": "fixed"})
+    stub = f"import json, os, sys\nfrom pathlib import Path\nrec = Path({str(record)!r})\nif sys.argv[1:2] == ['acp']:\n    reqs = []\n    for line in sys.stdin:\n        msg = json.loads(line)\n        reqs.append(msg)\n        m, i = msg['method'], msg['id']\n        if m == 'initialize':\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'agentCapabilities': {{'promptCapabilities': {{'image': True}}}}}}}}), flush=True)\n        elif m == 'session/new':\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'sessionId': 's1'}}}}), flush=True)\n        elif m == 'session/set_model':\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{}}}}), flush=True)\n        elif m == 'session/prompt':\n            print(json.dumps({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 's1', 'update': {{'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': {verify_reply!r}}}}}}}}}), flush=True)\n            print(json.dumps({{'jsonrpc': '2.0', 'id': i, 'result': {{'stopReason': 'end_turn', 'usage': {{'outputTokens': 5}}}}}}), flush=True)\n    settings = json.loads((Path(os.environ['ANTIGRAVITY_APP_DATA_DIR']) / 'settings.json').read_text(encoding='utf-8'))\n    with rec.open('a') as h:\n        h.write(json.dumps({{'argv': sys.argv[1:], 'settings': settings, 'reqs': reqs}}) + '\\n')\nelse:\n    with rec.open('a') as h:\n        h.write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n    print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': {locate_reply!r}, 'usage': {{'output_tokens': 5}}}}}}))\n"
+    bin_dir = tmp_path / "agy_bin"
+    bin_dir.mkdir()
+    script = bin_dir / "agy"
+    script.write_text(f"#!{sys.executable}\n{stub}\n", encoding="utf-8")
+    script.chmod(0o755)
+    register_stub(script)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{tmp_path}")
+    agy = Antigravity(model="gemini-4-neon", reasoning_effort="low", timeout=5)
+    out = PdfOcr(pdf, tmp_path / "agy.md", reviewer=agy, review_prompt="Formalize Theorem 2")
+    assert "|k| ≤ N" in out.read_text(encoding="utf-8")
+    entries = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2 and entries[0]["argv"][:3] == ["-p=", "--input-format", "stream-json"] and "--json-schema" in entries[0]["argv"]
+    assert entries[1]["argv"] == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"] and entries[1]["settings"]["toolPermission"] == "strict"
+    assert entries[1]["reqs"][2]["params"] == {"sessionId": "s1", "modelId": "gemini-4-neon-low"}
+    imgs = [Image.open(io.BytesIO(base64.b64decode(b["data"]))).convert("RGB") for b in entries[1]["reqs"][3]["params"]["prompt"] if b["type"] == "image"]
+    assert len(imgs) == 2 and imgs[0].getpixel((30, 30)) == (200, 30, 30) and imgs[1].getpixel((50, 50)) == (30, 160, 40)
 
 
 def _loc(status: str, targets: tuple[str, ...] = (), context: tuple[str, ...] = (), reason: str = "") -> tuple[str, None]:
