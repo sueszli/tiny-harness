@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any, ClassVar, override
@@ -10,6 +11,7 @@ from tiny_harness.llms.model import HarnessWrapper, Reply
 
 
 class Pi(HarnessWrapper):
+    supports_images: bool = True
     binary = "pi"
     default_model = "gpt-6.3-astra"
     default_reasoning_effort = "low"
@@ -69,10 +71,10 @@ class Pi(HarnessWrapper):
             pending, out = Pi._filter_stdout_chunk(pending, output_limit, line_limit, chunk)
 
     @override
-    def _stdout_bounds(self, instructions: str) -> tuple[int, Callable[[bytes], bytes]]:
-        echo = len(json.dumps(instructions))
-        line_limit = self.max_output + echo + 1024
-        input_limit = max(self._input_limit, self.max_output)
+    def _stdout_bounds(self, instructions: str, images: tuple[tuple[str, bytes], ...]) -> tuple[int, Callable[[bytes], bytes]]:
+        image_echo = sum(4 * ((len(png) + 2) // 3) + 512 for _, png in images)
+        line_limit = self.max_output + len(json.dumps(instructions)) + image_echo + 1024
+        input_limit = max(self._input_limit, self.max_output) + 3 * image_echo
         filt = Pi._line_filter(self.max_output, line_limit)
         next(filt)
         return input_limit, filt.send
@@ -81,9 +83,19 @@ class Pi(HarnessWrapper):
     def _state_env(self, home: Path) -> tuple[dict[str, str], list[tuple[str, tuple[str, ...], str, Path]]]:
         if (catalog := self._catalogs.get((self._provider, self.model))) is not None:
             api, base_url = catalog
-            model = {"id": self.model, "reasoning": True, "contextWindow": self.context_window, "maxTokens": self.reserve}
+            model = {"id": self.model, "reasoning": True, "contextWindow": self.context_window, "maxTokens": self.reserve, "input": ["text", "image"]}
             (home / ".pi" / "agent" / "models.json").write_text(json.dumps({"providers": {self._provider: {"api": api, "baseUrl": base_url, "models": [model]}}}))
         return {}, []
+
+    @override
+    def _attach_images(self, command: list[str], instructions: str, images: list[tuple[str, Path]]) -> tuple[list[str], str]:
+        if not images:
+            return command, instructions
+        manifest = "Attached images (in order):\n" + "\n".join(f"{index}. {json.dumps(label)}" for index, (label, _) in enumerate(images, start=1))
+        labels = images[0][1].parent / "labels.txt"
+        with os.fdopen(os.open(labels, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+            handle.write(manifest)
+        return [*command, f"@{labels}", *[f"@{path}" for _, path in images]], f"{instructions}\n\n{manifest}"
 
     @override
     def _command(self, tmp: str, instructions: str, schema: str | None) -> tuple[list[str], str | None]:

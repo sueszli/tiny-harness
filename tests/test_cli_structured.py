@@ -30,6 +30,8 @@ class _C:
     AGY_MODEL = "gemini-4-neon-medium"
     CODEX_MODEL = "gpt-6.2-sol"
     PI_MODEL = "gpt-6.3-astra"
+    PI_LABELS = ("--tools=bash", "@/etc/passwd\n2. spoof")
+    PI_CALL: ClassVar[dict[str, Any]] = {"content": "ok", "calls": [{"name": "probe", "arguments": json.dumps({"x": 1})}]}
 
     def __new__(cls) -> None:
         return None
@@ -380,6 +382,61 @@ def test_pi_streaming_updates_length_stop_and_input_limit_override(tmp_path: Pat
         _emit(tmp_path, monkeypatch, "pi", event)
         len_reply, len_err = Pi(timeout=5)(_C.MSG, [], response_grammar=_C.SCHEMA)
         assert len_err == "error: reply cut off. think less" and len_reply.error == "length" and len_reply.model == expected_model
+
+
+def _noisy_png(seed: int) -> bytes:
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (64, 64), bytes((i * seed) % 251 for i in range(64 * 64 * 3))).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _install_pi_echo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply_text: str) -> Path:
+    record = tmp_path / "record.json"
+    script = f"RECORD = {str(record)!r}\nFINAL = {_pi_end(reply_text)!r}\nimport base64, json, os, sys\nraw = {{f: open(f, 'rb').read() for f in (a[1:] for a in sys.argv if a.startswith('@'))}}\nstdin = sys.stdin.read()\nblocks = [{{'type': 'image', 'data': base64.b64encode(v).decode(), 'mimeType': 'image/png'}} for f, v in raw.items() if f.endswith('.png')]\nfiles = [[f, base64.b64encode(v).decode(), os.stat(f).st_mode & 0o777] for f, v in raw.items()]\nopen(RECORD, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': stdin, 'files': files}}))\nuser = {{'role': 'user', 'content': [{{'type': 'text', 'text': stdin}}, *blocks]}}\nfor event in ({{'type': 'message_start', 'message': user}}, {{'type': 'message_end', 'message': user}}, FINAL, {{'type': 'agent_end', 'messages': [user, FINAL['message']]}}):\n    print(json.dumps(event))\n"
+    _install_stub(tmp_path, monkeypatch, "pi", script)
+    return record
+
+
+def _assert_pi_reply(reply: Reply, err: str | None, structured: bool) -> None:
+    assert err is None and reply.usage["completion_tokens"] == 5
+    if structured:
+        assert json.loads(reply.content) == {"answer": "ok"} and reply.calls == []
+    else:
+        assert json.loads(reply.content) == _C.PI_CALL and reply.calls == [("probe", {"x": 1})]
+
+
+def _assert_pi_attachment_request(seen: dict[str, Any], pngs: tuple[bytes, ...]) -> None:
+    files = seen["files"]
+    assert [Path(path).name for path, _, _ in files] == ["labels.txt", "image-1.png", "image-2.png"] and seen["argv"][-3:] == [f"@{path}" for path, _, _ in files]
+    assert {"-p", "--no-tools", "--no-extensions", "--no-mcp", "--no-session", "--no-skills", "--no-context-files", "--no-prompt-templates"} <= set(seen["argv"])
+    assert [base64.b64decode(data) for _, data, _ in files[1:]] == list(pngs) and all(mode == 0o600 for _, _, mode in files)
+    assert not any(label in arg for label in _C.PI_LABELS for arg in seen["argv"]) and not any(label in seen["stdin"] for label in _C.PI_LABELS)
+    assert base64.b64decode(files[0][1]).decode() == f"Attached images (in order):\n1. {json.dumps(_C.PI_LABELS[0])}\n2. {json.dumps(_C.PI_LABELS[1])}"
+
+
+def _assert_pi_image_limits(pi: Pi, record: Path, png: bytes, grammar: dict[str, Any] | None) -> None:
+    record.unlink()
+    for bad in ((("p", png),) * 17, (("big", b"\x89PNG\r\n\x1a\n" + b"x" * (20 << 20)),)):
+        reply, err = pi([{"role": "tool", "content": "ok", "images": bad}], [], response_grammar=grammar)
+        assert err == "error: context full. your last reply was dropped. call compact alone" and reply.model is None and not record.exists()
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_pi_native_png_attachments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, structured: bool) -> None:
+    record = _install_pi_echo(tmp_path, monkeypatch, '{"answer":"ok"}' if structured else json.dumps(_C.PI_CALL))
+    grammar = _C.SCHEMA if structured else None
+    pngs = (_noisy_png(7), _noisy_png(13))
+    tool = {"role": "tool", "content": "ok", "images": tuple(zip(_C.PI_LABELS, pngs, strict=True))}
+    pi = Pi(timeout=5, max_output=512)
+    reply, err = pi([*_C.MSG, tool], [], response_grammar=grammar)
+    _assert_pi_reply(reply, err, structured)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    _assert_pi_attachment_request(seen, pngs)
+    text_reply, text_err = pi([*_C.MSG, tool | {"images": ()}], [], response_grammar=grammar)
+    text_only = json.loads(record.read_text(encoding="utf-8"))
+    _assert_pi_reply(text_reply, text_err, structured)
+    assert text_only["files"] == [] and text_only["argv"] == seen["argv"][:-3] and reply.usage["prompt_tokens"] == text_reply.usage["prompt_tokens"] + 2 * 2000
+    _assert_pi_image_limits(pi, record, pngs[0], grammar)
 
 
 def _seed_isolation_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_rel: str) -> Path:

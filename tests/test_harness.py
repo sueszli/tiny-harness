@@ -700,7 +700,7 @@ def test_cli_backends_map_reasoning_effort_validate_and_isolate_instances(tmp_pa
 def _parse_cli(monkeypatch: pytest.MonkeyPatch, cls: type[HarnessWrapper], stdout: str) -> str:
     with monkeypatch.context() as mp, tempfile.TemporaryDirectory() as root:
         if cls is Pi:
-            mp.setattr(Pi, "_stdout_bounds", lambda self, _instructions: (self.max_output, bytes))
+            mp.setattr(Pi, "_stdout_bounds", lambda self, _instructions, _images: (self.max_output, bytes))
         model, _ = fake_cli(Path(root), mp, cls, [stdout], raw=True)
         return model([])
 
@@ -1553,7 +1553,7 @@ def _assert_mm_engine_args_and_cli_grammar(tmp_path: Path, monkeypatch: pytest.M
 
 def test_multimodal_compatibility_and_openai_vllm_cli_image_flow(portal: BlockingPortal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert Openai.supports_images is True and Codex.supports_images is True and Model.supports_images is False and HarnessWrapper.supports_images is False
-    assert all(not cls.supports_images for cls in (Claude, Antigravity, Pi))
+    assert Pi.supports_images is True and all(not cls.supports_images for cls in (Claude, Antigravity))
     done = json.dumps({"content": "Done.", "calls": []})
     _assert_openai_mm(tmp_path, monkeypatch, done)
     q27, engine, tiny_msgs, base_len = _assert_vllm_mm(portal, tmp_path)
