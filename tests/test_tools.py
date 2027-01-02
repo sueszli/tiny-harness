@@ -20,6 +20,7 @@ from pytest_mock import MockerFixture
 from tiny_harness.agents.agent import Agent
 from tiny_harness.agents.lean_author import LeanAuthor
 from tiny_harness.agents.lean_prover import LeanProver
+from tiny_harness.agents.python_author import PythonAuthor
 from tiny_harness.agents.velvet_author import VelvetAuthor
 from tiny_harness.main import ExecutionLoop
 from tiny_harness.sandbox import Sandbox
@@ -75,7 +76,7 @@ def call(tool_call: tuple[str, dict[str, object]], cwd: Path) -> str:
 
 @pytest.fixture
 def core_tools() -> tuple[type[Tool], ...]:
-    return (Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalPython, EvalVelvet, LeanAuthor, LeanProver, Read, RunPython, VelvetAuthor, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write)
+    return (Bash, Compact, CompileLean, CompileVelvet, Edit, EvalLean, EvalPython, EvalVelvet, LeanAuthor, LeanProver, PythonAuthor, Read, RunPython, VelvetAuthor, VerifyLeanDefs, VerifyLeanTheorem, VerifyVelvet, Write)
 
 
 def test_agent_and_tool_namespaces() -> None:
@@ -157,6 +158,7 @@ def test_tools_have_their_spec_and_order(core_tools: tuple[type[Tool], ...]) -> 
     assert list(CompileVelvet.spec["function"]["parameters"]["properties"]) == ["source", "timeout"]
     assert list(LeanAuthor.spec["function"]["parameters"]["properties"]) == ["text"]
     assert list(LeanProver.spec["function"]["parameters"]["properties"]) == ["statement"]
+    assert list(PythonAuthor.spec["function"]["parameters"]["properties"]) == ["text"]
 
 
 class ContextTool(Tool):

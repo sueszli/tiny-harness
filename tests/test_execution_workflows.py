@@ -55,7 +55,7 @@ def test_dispatch_rejects_empty_calls_for_every_registered_tool() -> None:
             assert error.startswith("error: ") and error.endswith(": Missing required argument"), (tool.name, error)
             assert error.split(": ")[1] in schema["required"], (tool.name, error)
             checked.append(tool.name)
-    assert checked == "bash compact compile_lean compile_velvet edit eval_lean eval_python eval_velvet lean_author lean_prover read run_python velvet_author verify_lean_defs verify_lean_theorem verify_velvet write".split()
+    assert checked == "bash compact compile_lean compile_velvet edit eval_lean eval_python eval_velvet lean_author lean_prover python_author read run_python velvet_author verify_lean_defs verify_lean_theorem verify_velvet write".split()
 
 
 @pytest.mark.usefixtures("tmp_cwd")
